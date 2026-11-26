@@ -457,7 +457,7 @@ Java for a service is written only by the deterministic FULL materializer (skill
 The following materializer capabilities describe its currently supported technical profile, not requirements to transplant into every extracted archetype. Before using a different archetype, establish backend support for its Java version, templates, persistence and test framework; stop on unsupported profiles instead of rewriting the archetype to match the backend.
 For the supported pattern the materializer generates JUnit 5/Mockito tests with a rule traceability register and a static JaCoCo scope report (`tests-traceability.yml`, `coverage-scope.yml`, always `not-verified`); persistence tests need an explicitly authorized test-database dependency.
 Declared parameter/DTO constraints are exercised through Bean Validation, audit dates use an injectable `Clock` (system default zone, never SYSDATE), and `coverage-scope.yml` reports tool states honestly (Maven/Checkstyle/JaCoCo never claimed).
-The materializer also assembles the archetype technical files into a complete Maven project (`assemble_project.py`; `application.properties` is only created when absent, D-015) and `validation_evidence.py` records real offline Maven/Checkstyle/JaCoCo results bound to the exact project hash (stale when it changes; Maven runs only with explicit authorization).
+The materializer also assembles the archetype technical files into a complete Maven project (`assemble_project.py`; every generated claro-spring-ms Java 21 service ALWAYS includes `.mvn/`, `mvnw`, `mvnw.cmd`, `Dockerfile`, `Jenkinsfile` and `config/` (deployment, ExternalSecret, configmap) with no authorization needed; environment values without an approved source appear as `<<REQUIRED:name>>` placeholders, are reported in `pendingDeploymentParameters` and are never invented; planner/validator/final report must check them; `application.properties` is only created when absent, D-015) and `validation_evidence.py` records real offline Maven/Checkstyle/JaCoCo results bound to the exact project hash (stale when it changes; Maven runs only with explicit authorization).
 
 Existing output files modified by hand (or listed as user-owned) are preserved; replacing them needs an authorization bound to their exact content.
 `src/main/resources/application*.properties` is local environment configuration: never read, analyzed, reported, compared or overwritten by the generator; the only exception (claro-spring-ms 1.0.1, D-015) is creating `application.properties` when it does not exist, with `${ENV}` placeholders and no secrets.
@@ -521,6 +521,27 @@ serialize same-service `workspace_cli.py run` calls that write shared artifacts,
 checkpoints, manifests or reviews. Serialize canonical publication.
 Normal generation does not run global regression suites or Maven by default.
 
+## Fast single flow (all services)
+
+Every service (HTTP with Swagger, sparx-only HTTP, non-HTTP batch) follows one
+flow, without modes or per-service rules. Each invocation starts with
+`workspace_cli.py flow <service>`: fail-fast preflight (inputs, archetype/profile
+backend capability, gate state), then content-hash reuse of every recorded stage.
+Pipeline scripts run through `workspace_cli.py run`, the gate through
+`gate-evaluate`/`resume`, generation through `materialize`; each records the
+SHA-256 of what it consumed and produced plus start/end/duration and
+executed|reused (`stage-cache/`, checkpoint `stages`/`lastRun`, `timings`).
+Unchanged stages are reused, changed ones rerun with only their dependents, an
+unchanged technical failure is reported once and not retried. Materialization
+writes only changed files (none when unchanged) and runs one static validation.
+Generation never runs Maven, tests, Checkstyle, JaCoCo or coverage rounds;
+required official Checkstyle (D-014) is reported `unverified` and remains a
+separately authorized task. Reuse never relaxes the consistency gate, manual-file
+protection or the application-properties exclusion.
+`flow` prints a compact summary (one line when nothing changed) and, right after
+target authority exists, a non-blocking `capability-gap` list of Sparx DB/steps the
+rest-orchestration-ir backend cannot express (`capability_gap.py`; indicators only).
+Resolve or report a listed gap BEFORE planning; never extend the generator open-ended.
 ## Service Generation Orchestrator
 
 ### Non-HTTP batch backend
@@ -575,7 +596,8 @@ Resume the current service generation from its checkpoint.
 Decision for <conflict-id>: <approved resolution>.
 ```
 
-Unchanged completed phases are reused. Generation reads only the implementation
+Unchanged completed phases are reused (byte-identical inputs/outputs, checked by
+`workspace_cli.py flow`). Generation reads only the implementation
 plan, generation parameters, consolidated service specification and archetype;
 it must not reread raw Sparx. The normal stop is production code, planned tests
 and static/offline validation. Maven, database access and deployment require

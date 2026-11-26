@@ -19,6 +19,13 @@ from typing import Any
 OPENAPI_PATH = Path(".factory/openapi-spec.yml")
 SPARX_PATH = Path(".factory/sparx-spec.yml")
 OUTPUT_PATH = Path(".factory/service-spec.yml")
+DETAIL_PATH = Path(".factory/sparx-authoritative-endpoint-detail.yml")
+ATTACHMENTS_PATH = Path(".factory/sparx-attachments.yml")
+IR_PATH = Path(".factory/rest-orchestration-ir.yml")
+SKILLS_DIR = Path(__file__).resolve().parents[2]
+sys.path.insert(1, str(SKILLS_DIR / "service-workspace" / "scripts"))
+import sandbox_paths  # noqa: E402  (containment through the sandbox runner links)
+DETAIL_EVIDENCE_KEYS = ("evidenceId", "pageEvidenceKey", "ownEvidenceKey", "sectionEvidenceId")
 PRIMARY_FIELDS = ("headings", "properties", "textBlocks", "tables", "operations", "activities", "processes", "links")
 VALIDATION_KEYWORDS = {
     "required", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
@@ -45,7 +52,8 @@ def yaml_support() -> Any:
 
 
 def safe_read_yaml(path: Path, yaml: Any, root: Path) -> tuple[Any, bytes]:
-    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+    # Containment is checked on the fully resolved location; the sandbox runner links are followed only into their own targets.
+    if path.is_symlink() or not path.is_file() or not sandbox_paths.contained(path, root):
         raise ReconciliationFailure(f"Missing or unsafe approved input: {path}")
     payload = path.read_bytes()
     try:
@@ -163,6 +171,77 @@ def source_inventory(source_unit: dict[str, Any]) -> set[str]:
     return inventory
 
 
+def detail_inventory(node: Any) -> set[str]:
+    """Every evidence identifier emitted by the target-local authoritative endpoint detail (pages, embedded documents, sections, rows)."""
+    found: set[str] = set()
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in DETAIL_EVIDENCE_KEYS and isinstance(value, str) and value:
+                found.add(value)
+            elif key == "evidenceIds" and isinstance(value, dict):
+                found.update(str(v) for v in value.values() if isinstance(v, str) and v)
+            else:
+                found |= detail_inventory(value)
+    elif isinstance(node, list):
+        for item in node:
+            found |= detail_inventory(item)
+    return found
+
+
+def literal_citations(node: Any) -> list[str]:
+    """`<bindingId>#<literal>` citations found in `evidence` lists (the closed IR citation form)."""
+    found: list[str] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "evidence" and isinstance(value, list):
+                found.extend(v for v in value if isinstance(v, str) and "#" in v)
+            else:
+                found.extend(literal_citations(value))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(literal_citations(item))
+    return found
+
+
+def target_local_evidence(root: Path, sparx: dict[str, Any], yaml: Any) -> tuple[set[str], dict[str, Any]]:
+    """Sparx-only evidence model without whole-export semantic units.
+
+    The citation universe is the target-local authoritative endpoint detail (authoritative branch only), bound by sha256 to sparx-spec
+    `authority.detailSha256`. Literal `<binding>#<text>` citations are grounded in their hash-checked sources, which must be declared by the
+    rest-orchestration IR and belong to the target attachment closure. Nothing outside these bound artifacts can be cited.
+    """
+    detail, detail_bytes = safe_read_yaml(root / DETAIL_PATH, yaml, root)
+    if detail.get("kind") != "sparx-authoritative-endpoint-detail":
+        raise ReconciliationFailure("Target-local evidence requires the sparx-authoritative-endpoint-detail artifact.")
+    if (sparx.get("authority") or {}).get("detailSha256") != digest(detail_bytes):
+        raise ReconciliationFailure("sparx-spec authority.detailSha256 must bind the current target-local endpoint detail.")
+    inventory = detail_inventory(detail)
+    if not inventory:
+        raise ReconciliationFailure("The target-local endpoint detail carries no evidence identifiers.")
+    trace = {"evidenceModel": "target-local-endpoint-detail",
+             "endpointDetail": {"path": DETAIL_PATH.as_posix(), "sha256": digest(detail_bytes)}}
+    citations = literal_citations(sparx.get("active") or {})
+    if citations:
+        ir_path = root / IR_PATH
+        if not ir_path.is_file():
+            raise ReconciliationFailure("Literal <binding>#<text> citations need the source bindings of .factory/rest-orchestration-ir.yml.")
+        ir, ir_bytes = safe_read_yaml(ir_path, yaml, root)
+        attachments, _ = safe_read_yaml(root / ATTACHMENTS_PATH, yaml, root)
+        allowed = {b.get("path") for b in attachments.get("sourceBindings") or []}
+        bindings = ir.get("sourceBindings") or []
+        foreign = sorted(str(b.get("path")) for b in bindings if not isinstance(b, dict) or b.get("path") not in allowed)
+        if foreign:
+            raise ReconciliationFailure(f"Literal citations bind sources outside the target attachment closure: {foreign[:5]}")
+        sys.path.insert(1, str(SKILLS_DIR / "plan-service-implementation" / "scripts"))
+        import rest_orchestration_ir as irm
+        try:
+            irm.ground(bindings, [("sparx-spec.active", citations)], root)
+        except irm.IRError as exc:
+            raise ReconciliationFailure(str(exc)) from exc
+        trace["literalEvidence"] = {"bindingsFrom": IR_PATH.as_posix(), "irSha256": digest(ir_bytes), "citations": len(citations)}
+    return inventory, trace
+
+
 def _enforce_consistency_gate():
     """Mandatory Sparx/Swagger consistency gate: no consolidation, planning or generation unless it is cleared (service workspace)."""
     import sys as _sys
@@ -197,8 +276,8 @@ def main() -> int:
         contract_path = OPENAPI_PATH
         contract_owner = 'openapi'
         if sparx_only_mode:
-            import sparx_only
             import consistency_gate
+            import sparx_only
             contract_path = Path('.factory/sparx-http-contract.yml')
             from decision_reviews import consumer_workspace
             actual_repo, _ = consumer_workspace(factory.resolve())
@@ -208,6 +287,12 @@ def main() -> int:
         else:
             openapi, openapi_bytes = safe_read_yaml(root / OPENAPI_PATH, yaml, root)
         sparx, sparx_bytes = safe_read_yaml(root / SPARX_PATH, yaml, root)
+        local_inventory = None
+        local_trace = None
+        if not ((sparx.get("traceability") or {}).get("sourceUnits")):
+            # Target-local analysis (sparx-only or OpenAPI contract): no whole-export semantic units exist; cite the bound authoritative
+            # endpoint detail (hash-bound by sparx-spec authority.detailSha256) and literal citations grounded in the attachment closure instead.
+            local_inventory, local_trace = target_local_evidence(root, sparx, yaml)
         output = (root / args.output).absolute()
         if output.parent.resolve() != factory.resolve() or output.is_symlink():
             raise ReconciliationFailure("Output must be a regular file directly under .factory/.")
@@ -232,6 +317,12 @@ def main() -> int:
             raise ReconciliationFailure(f"Normalized OpenAPI has duplicate active method/path pairs: {duplicate_openapi}")
 
         sparx_active = ((sparx.get("active") or {}).get("operations") or [])
+        omitted_keys = {}
+        for item in ((sparx.get("omitted") or {}).get("operations") or []):
+            okey = (normalized_method(item.get("method")), normalized_path(item.get("path")))
+            if not all(okey) or not str(item.get("reason") or "").strip():
+                raise ReconciliationFailure("An omitted operation needs method, path and a reason (explicit contract-only decision).")
+            omitted_keys[okey] = item
         sparx_ops = merge_exact_operations(sparx_active)
         sparx_unmatched = []
         operation_specs = []
@@ -274,6 +365,10 @@ def main() -> int:
                     status = "partially-matched"
                     behavior_actions = [copy.deepcopy(value) for value in route_references]
                     partial_count += 1
+                elif key in omitted_keys:
+                    status = "contract-only-omitted"
+                    behavior_actions = []
+                    no_behavior_count += 1
                 else:
                     status = "no-sparx-behavior"
                     behavior_actions = []
@@ -365,7 +460,7 @@ def main() -> int:
             and operation.get("contract", {}).get("security") is not None
             for operation in operation_specs)
         behavior_complete = not all_ambiguities and not all_missing and all(
-            operation["behavior"]["matchStatus"] == "matched" for operation in operation_specs)
+            operation["behavior"]["matchStatus"] in ("matched", "contract-only-omitted") for operation in operation_specs)
         required_sparx_gaps = bool(all_missing or all_ambiguities)
         implementation_ready = contract_complete and behavior_complete and not required_sparx_gaps
         blockers = []
@@ -374,7 +469,7 @@ def main() -> int:
         if all_ambiguities:
             blockers.extend(f"Unresolved behavior ambiguity: {item.get('reason', item.get('type', 'unspecified'))}"
                             for item in all_ambiguities)
-        if any(operation["behavior"]["matchStatus"] != "matched" for operation in operation_specs):
+        if any(operation["behavior"]["matchStatus"] not in ("matched", "contract-only-omitted") for operation in operation_specs):
             blockers.append("One or more active OpenAPI operations lack exact Sparx behavior matches.")
         spec["readiness"] = {"contractComplete": contract_complete, "behaviorComplete": behavior_complete,
                               "implementationReady": implementation_ready, "blockers": blockers,
@@ -398,20 +493,22 @@ def main() -> int:
         for reviewed in review_decisions:
             reviewed_evidence.update(map(str, reviewed.get("evidenceIds") or []))
         evidence_universe = set().union(*unit_paths.values()) if unit_paths else set()
+        if local_inventory is not None:
+            evidence_universe = set(local_inventory)
         for operation in operation_specs:
             for category in ("actions", "processes", "integrations", "persistence", "validations", "errors"):
                 for behavior in operation["behavior"].get(category, []):
-                    verify_semantic_refs(behavior, evidence_universe, unit_paths, reviewed_evidence)
+                    verify_semantic_refs(behavior, evidence_universe, unit_paths, reviewed_evidence, local=local_inventory)
         for category in ("processes", "actions", "integrations", "persistence", "validations", "mappings", "errors"):
             for behavior in behavior_context.get(category, []):
-                verify_semantic_refs(behavior, evidence_universe, unit_paths, reviewed_evidence)
+                verify_semantic_refs(behavior, evidence_universe, unit_paths, reviewed_evidence, local=local_inventory)
         for operation in inactive_operations:
-            verify_semantic_refs(operation, evidence_universe, unit_paths, reviewed_evidence)
+            verify_semantic_refs(operation, evidence_universe, unit_paths, reviewed_evidence, local=local_inventory)
             decision_refs = set(map(str, operation.get("reviewedDecisionEvidenceIds") or []))
             if operation.get("reviewedDecisionId") and not decision_refs <= reviewed_evidence:
                 raise ReconciliationFailure("Inactive-operation decision citations do not resolve to reviewed-decision provenance.")
         for lifecycle in spec["traceability"]["sparx"]["lifecycleStates"]:
-            verify_semantic_refs(lifecycle, evidence_universe, unit_paths, reviewed_evidence)
+            verify_semantic_refs(lifecycle, evidence_universe, unit_paths, reviewed_evidence, local=local_inventory)
         trace_evidence = set(map(str, spec["traceability"]["sparx"]["evidenceUsed"] or []))
         if not trace_evidence <= (evidence_universe | reviewed_evidence):
             raise ReconciliationFailure("Sparx evidenceUsed includes IDs outside referenced target units/reviewed decision.")
@@ -420,7 +517,11 @@ def main() -> int:
         for category in ("ambiguities", "missingEvidence"):
             for unresolved in all_ambiguities if category == "ambiguities" else all_missing:
                 verify_semantic_refs(unresolved, evidence_universe, unit_paths, reviewed_evidence,
-                                     allow_empty=(category == "missingEvidence"))
+                                     allow_empty=(category == "missingEvidence"), local=local_inventory)
+        if local_trace is not None:
+            spec["traceability"]["sparx"].update(copy.deepcopy(local_trace))
+        if sparx.get("knownLimitations"):
+            spec["knownLimitations"] = copy.deepcopy(sparx["knownLimitations"])
         if conflicts:
             spec["validation"]["warnings"].append("Active source conflicts block affected reconciliation.")
 
@@ -476,7 +577,7 @@ def recalculate_readiness(root: Path, output_arg: Path, archetype_arg: Path, yam
         raise ReconciliationFailure("Readiness output must be a regular file directly under .factory/.")
     archetype_path = (root / archetype_arg).absolute()
     if (archetype_path.is_symlink() or not archetype_path.is_file()
-            or not archetype_path.resolve().is_relative_to(root)):
+            or not sandbox_paths.contained(archetype_path, root)):
         raise ReconciliationFailure(f"Missing or unsafe archetype manifest: {archetype_arg}")
 
     spec, original_bytes = safe_read_yaml(output, yaml, root)
@@ -664,13 +765,16 @@ def build_operation(operation: dict[str, Any], index: int, match_status: str,
 
 def verify_semantic_refs(item: dict[str, Any], inventory: set[str],
                          unit_inventories: dict[str, set[str]], reviewed_evidence: set[str],
-                         allow_empty: bool = False) -> None:
+                         allow_empty: bool = False, local: set[str] | None = None) -> None:
     citations = set(map(str, item.get("evidenceIds") or item.get("evidence") or []))
     if not citations and not allow_empty:
         raise ReconciliationFailure("A consolidated semantic item has no evidenceIds.")
     source_units = item.get("sourceUnits") or []
     source_unit_ids = {str(source.get("unitId")) for source in source_units}
     accessible = set().union(*(unit_inventories.get(uid, set()) for uid in source_unit_ids)) if source_unit_ids else set()
+    if local is not None and not source_unit_ids:
+        # Target-local evidence model (sparx-only without semantic units): only the bound authoritative endpoint detail is citable.
+        accessible = set(local)
     # Decision legend IDs are external to Stage 2A units but are preserved verbatim in reviewed-decision traceability.
     allowed = accessible | (reviewed_evidence if item.get("reviewedDecisionId") else set())
     if not citations <= allowed:

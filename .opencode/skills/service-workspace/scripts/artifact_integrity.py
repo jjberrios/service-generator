@@ -4,6 +4,7 @@ from fnmatch import fnmatch
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
+import sys
 import tempfile
 
 import file_protection as fp
@@ -79,8 +80,17 @@ def archetype_hashes(root):
 
 
 def write_atomic(target, data):
-    """Unique same-directory staging; readers see old or new complete file bytes."""
+    """Unique same-directory staging; readers see old or new complete file bytes.
+
+    Identical existing content is left untouched (idempotent re-runs write nothing); returns whether a write happened.
+    """
     target = Path(target)
+    sys.audit('artifact.write', str(target))      # intended output, also when identical bytes make the write unnecessary
+    try:
+        if target.is_file() and not target.is_symlink() and target.stat().st_size == len(data) and target.read_bytes() == data:
+            return False
+    except OSError:
+        pass
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix='.' + target.name + '.', suffix='.tmp', dir=target.parent)
     try:
@@ -92,6 +102,7 @@ def write_atomic(target, data):
     finally:
         if os.path.exists(name):
             os.unlink(name)
+    return True
 
 
 @contextmanager

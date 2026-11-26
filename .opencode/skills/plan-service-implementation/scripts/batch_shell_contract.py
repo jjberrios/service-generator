@@ -1,7 +1,12 @@
 """Closed, evidence-backed batch IR. No Java snippets or implicit business defaults."""
 import re
 
-PROFILE = 'batch-shell-jar-spring-xml-log4j-sftp-junit4'
+import archetype_contract as _contracts
+
+PROFILE = _contracts.BATCH_SHELL
+PAYMENT_PROFILE = _contracts.BATCH_SHELL_PAYMENT
+PROFILES = (PROFILE, PAYMENT_PROFILE)
+PAYMENT_FEATURES = frozenset(_contracts.CAPABILITIES[PAYMENT_PROFILE]['featureModules'])
 KEYWORDS = set(('abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null _').split())
 IDENTIFIER = re.compile(r'^[A-Za-z][A-Za-z0-9_]*$')
 PROPERTY = re.compile(r'^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+$')
@@ -14,7 +19,17 @@ PORTS_FLOW = 'ports-flow'
 RESERVED_LOCALS = {'msjTrx', 'nomMetodoActual', 'tiempoInicio', 'messageTransaction', 'idTransaccion', 'e', 'logger',
                    'externalProperties', 'service', 'appender'}
 PRIMITIVES = ('String', 'Integer', 'Long', 'Boolean')
+FIELD_TYPES = PRIMITIVES + ('Double',)
+TRANSFORMS = {'group-by': ('source', 'key', 'into', 'group', 'itemsField'),
+              'match': ('group', 'itemsField', 'other', 'key', 'into', 'intoDto', 'map'),
+              'diff-filter': ('source', 'left', 'right', 'into', 'intoDto', 'map')}
 GENERIC_FIELDS = {'log4jDir', *(code + part for code in ('idf0', 'idf1', 'idt1', 'idt2', 'idt3') for part in ('Codigo', 'Mensaje'))}
+# The payment archetype template always binds these keys/fields in PropertiesExterno (REST timeouts and the SOAP decrypt proxy).
+PAYMENT_WS_KEYS = ('ws.ebsConsultaClavesWS.url', 'ws.ebsConsultaClavesWS.max.request.timeout',
+                   'ws.ebsConsultaClavesWS.max.connection.timeout', 'ws.ebsConsultaClavesWS.codigo.aplicacion')
+PAYMENT_KEYS = frozenset(PAYMENT_WS_KEYS + ('rest.connect.timeout.ms', 'rest.read.timeout.ms'))
+PAYMENT_FIELDS = frozenset({'propCodigoAplicacion', 'wsEbsConsultaClavesWSUrl', 'wsEbsConsultaClavesWSMaxRequestTimeout',
+                            'wsEbsConsultaClavesWSMaxConnectionTimeout', 'restConnectTimeoutMs', 'restReadTimeoutMs'})
 
 
 def require(ok, message):
@@ -36,6 +51,11 @@ def keys(obj, allowed, required):
 
 def features_of(generation):
     """Feature modules the selected archetype declares AND this backend implements."""
+    if (generation or {}).get('profile') == PAYMENT_PROFILE:
+        # The payment archetype records backendSupport as not-implemented until its human freeze;
+        # the backend capability registry is the authority for which modules this profile implements.
+        return frozenset(m['id'] for m in generation.get('featureModules', ())
+                         if isinstance(m, dict) and m.get('id') in PAYMENT_FEATURES)
     return frozenset(m['id'] for m in (generation or {}).get('featureModules', ())
                      if isinstance(m, dict) and str(m.get('backendSupport', '')).startswith('supported'))
 
@@ -46,9 +66,10 @@ def _validate_ports_flow(batch, evidence):
     require(isinstance(omitted, list) and omitted, 'ports-flow scope requires explicit omittedBehavior')
     ids = set()
     for item in omitted:
-        keys(item, ('id', 'description', 'evidence'), ('id', 'description', 'evidence'))
-        require(identifier(item['id']) not in ids and isinstance(item['description'], str) and item['description'].strip(),
-                'omitted behavior needs a unique id and description')
+        keys(item, ('id', 'description', 'evidence', 'accepted'), ('id', 'description', 'evidence'))
+        require(identifier(item['id']) not in ids and isinstance(item['description'], str) and item['description'].strip()
+                and item.get('accepted', True) is True,
+                'omitted behavior needs a unique id and description (accepted, when present, must be true)')
         ids.add(item['id'])
         evidence(item)
     require(batch['connections'] == [] and batch['steps'] == [] and batch['properties'] == [],
@@ -61,6 +82,7 @@ def _validate_ports_flow(batch, evidence):
 
     dtos = {}
     require(isinstance(batch['dtos'], list) and batch['dtos'], 'dtos required')
+    all_dtos = {d.get('name') for d in batch['dtos'] if isinstance(d, dict)}
     for dto in batch['dtos']:
         keys(dto, ('name', 'fields', 'evidence'), ('name', 'fields', 'evidence'))
         name = identifier(dto['name'])
@@ -70,7 +92,10 @@ def _validate_ports_flow(batch, evidence):
         fnames = set()
         for field in dto['fields']:
             keys(field, ('name', 'type'), ('name', 'type'))
-            require(identifier(field['name']) not in fnames and field['type'] in PRIMITIVES, 'invalid dto field')
+            ftype = field['type']
+            require(identifier(field['name']) not in fnames and isinstance(ftype, str) and (
+                ftype in FIELD_TYPES or (ftype.startswith('List<') and ftype.endswith('>') and ftype[5:-1] in all_dtos)),
+                'invalid dto field')
             fnames.add(field['name'])
         dtos[name] = {f['name']: f['type'] for f in dto['fields']}
 
@@ -165,9 +190,12 @@ def _validate_ports_flow(batch, evidence):
             cond_keys = {'left', 'op', 'right', 'all', 'any'}
             extra = {'call': {'port', 'method', 'args', 'result', 'onFailure'}, 'for-each': {'list', 'item', 'steps'},
                      'if': cond_keys | {'then', 'else'}, 'guard': cond_keys}
+            extra.update({k: set(v) for k, v in TRANSFORMS.items()})
             require(kind in extra, f'unsupported flow step kind {kind!r}')
             required = {'call': {'port', 'method', 'args', 'onFailure'}, 'for-each': {'list', 'item', 'steps'},
-                        'if': {'then'}, 'guard': set()}[kind]
+                        'if': {'then'}, 'guard': set()}
+            required.update({k: set(v) for k, v in TRANSFORMS.items()})
+            required = required[kind]
             keys(step, common | extra[kind], common | required)
             require(identifier(step['id']) not in seen, 'duplicate flow step id')
             seen.add(step['id'])
@@ -196,6 +224,10 @@ def _validate_ports_flow(batch, evidence):
                 require(identifier(step['item']) not in env, 'loop variable already declared')
                 require(step['item'] not in RESERVED_LOCALS and step['item'] not in port_fields, 'loop variable collides with a generated name')
                 walk(step['steps'], {**env, step['item']: item_type}, depth + 1)
+            elif kind in TRANSFORMS:
+                require(identifier(step['into']) not in env and step['into'] not in RESERVED_LOCALS
+                        and step['into'] not in port_fields, 'transform result variable invalid or already declared')
+                env[step['into']] = _transform(step, env, dtos)
             elif kind == 'guard':
                 require(in_loop, 'guard only inside for-each')
                 condition(step, env)
@@ -211,7 +243,55 @@ def _validate_ports_flow(batch, evidence):
         validate_adapters(batch, evidence)
 
 
+def _field_of(dto, field, dtos):
+    require(dto in dtos and field in dtos[dto], f'unknown field {dto}.{field}')
+    return dtos[dto][field]
+
+
+def _list_of(env, name, dtos):
+    require(name in env and env[name].startswith('List<') and env[name][5:-1] in dtos, 'list variable of a dto expected')
+    return env[name][5:-1]
+
+
+def _mapping(step, sources, dtos, target):
+    """`map` entries {to, from: <alias>.<field>}: every target field type must equal its source field type."""
+    require(target in dtos and isinstance(step['map'], list) and step['map'], 'map and a declared target dto required')
+    done = set()
+    for entry in step['map']:
+        keys(entry, ('to', 'from'), ('to', 'from'))
+        alias, _, field = str(entry['from']).partition('.')
+        require(alias in sources and field and entry['to'] not in done, 'invalid map entry')
+        done.add(entry['to'])
+        require(_field_of(sources[alias], field, dtos) == _field_of(target, entry['to'], dtos), 'map field types differ')
+
+
+def _transform(step, env, dtos):
+    """Validate one in-memory transformation; returns the declared type of its result variable."""
+    kind = step['kind']
+    if kind == 'group-by':
+        item = _list_of(env, step['source'], dtos)
+        group = step['group']
+        require(group in dtos, 'unknown group dto')
+        require(_field_of(item, step['key'], dtos) == _field_of(group, step['key'], dtos), 'group key types differ')
+        require(_field_of(group, step['itemsField'], dtos) == f'List<{item}>', 'itemsField must be a list of the source items')
+        return f'List<{group}>'
+    if kind == 'match':
+        group = env.get(step['group'])
+        require(group in dtos, 'match needs a group dto variable')
+        items = _field_of(group, step['itemsField'], dtos)
+        require(items.startswith('List<'), 'itemsField must be a list')
+        item, other = items[5:-1], _list_of(env, step['other'], dtos)
+        require(_field_of(item, step['key'], dtos) == _field_of(other, step['key'], dtos), 'match key types differ')
+        _mapping(step, {'group': group, 'item': item, 'other': other}, dtos, step['intoDto'])
+        return f'List<{step["intoDto"]}>'
+    item = _list_of(env, step['source'], dtos)
+    require(_field_of(item, step['left'], dtos) == _field_of(item, step['right'], dtos), 'compared field types differ')
+    _mapping(step, {'item': item}, dtos, step['intoDto'])
+    return f'List<{step["intoDto"]}>'
+
+
 VERBS = ('GET', 'POST', 'PATCH')
+JSON_PATH = re.compile(r'^[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*$')
 RESULTS = ('none', 'scalar', 'single', 'list')
 MAIL_FIELDS = ('subject', 'to', 'cc', 'bcc', 'bodyFormat', 'body')
 
@@ -226,6 +306,39 @@ def _ref(text, params, dtos):
         return dtos[kind][field]
     require(kind in PRIMITIVES, f'argument {name!r} is not a primitive')
     return kind
+
+
+def _now(spec):
+    keys(spec, ('format', 'plusDays'), ('format',))
+    require(isinstance(spec['format'], str) and spec['format'].strip()
+            and isinstance(spec.get('plusDays', 0), int) and not isinstance(spec.get('plusDays', 0), bool),
+            'now needs a date format and an optional integer plusDays')
+
+
+def _rest_extras(method, params, dtos, returns, inner):
+    """Headers, path parameters and response envelope of a REST method (all explicit, evidence-backed)."""
+    for header in method.get('headers', []):
+        keys(header, ('name', 'value', 'now', 'userKey'), ('name',))
+        require(isinstance(header['name'], str) and header['name'] and
+                sum(k in header for k in ('value', 'now', 'userKey')) == 1, 'header needs exactly one of value/now/userKey')
+        if 'now' in header:
+            _now(header['now'])
+        elif 'userKey' in header:
+            require(header['userKey'] is True, 'userKey must be true')
+        else:
+            require(isinstance(header['value'], str) and header['value'], 'header value must be text')
+    tokens = set()
+    for pp in method.get('pathParams', []):
+        keys(pp, ('token', 'from'), ('token', 'from'))
+        require(isinstance(pp['token'], str) and re.fullmatch(r'\{[A-Za-z]+\}', pp['token']) and pp['token'] in method['path']
+                and pp['token'] not in tokens, 'path token like {name} present in the path')
+        tokens.add(pp['token'])
+        _ref(pp['from'], params, dtos)
+    require(re.sub(r'\{[A-Za-z]+\}', '', method['path']) == method['path'] or tokens == set(re.findall(r'\{[A-Za-z]+\}', method['path'])),
+            'every path token needs a pathParams entry')
+    if 'responsePath' in method:
+        require(isinstance(method['responsePath'], str) and JSON_PATH.fullmatch(method['responsePath'])
+                and (returns.startswith('List<') or inner in dtos), 'responsePath only applies to dto/list results')
 
 
 def validate_adapters(batch, evidence):
@@ -279,8 +392,10 @@ def validate_adapters(batch, evidence):
                 else:
                     require(cols == [], 'columns only apply to dto results')
             elif port['kind'] == 'rest':
-                keys(method, ('name', 'httpMethod', 'path', 'query', 'body', 'assumed', 'evidence', 'okStatus'),
+                keys(method, ('name', 'httpMethod', 'path', 'query', 'body', 'assumed', 'evidence', 'okStatus',
+                              'headers', 'pathParams', 'responsePath'),
                      ('name', 'httpMethod', 'path', 'query', 'body', 'assumed', 'evidence'))
+                _rest_extras(method, params, dtos, returns, inner)
                 require(method['httpMethod'] in VERBS, 'unsupported http method')
                 require(isinstance(method['path'], str) and method['path'].startswith('/') and ' ' not in method['path'],
                         'path must start with /')
@@ -291,7 +406,12 @@ def validate_adapters(batch, evidence):
                             and all(isinstance(s, int) and 100 <= s <= 599 for s in method['okStatus']),
                             'okStatus only applies to Boolean rest methods and lists HTTP statuses')
                 for q in method['query']:
-                    keys(q, ('name', 'value', 'from'), ('name',))
+                    keys(q, ('name', 'value', 'from', 'now'), ('name',))
+                    if 'now' in q:
+                        require(sum(k in q for k in ('from', 'value', 'now')) == 1 and isinstance(q['name'], str) and q['name'],
+                                'query entry needs exactly one of from/value/now')
+                        _now(q['now'])
+                        continue
                     require(all(isinstance(q[k], str) and q[k] for k in q), 'query entries need text')
                     require(('from' in q) != ('value' in q), 'query entry needs exactly one of from/value')
                     if 'from' in q:
@@ -299,9 +419,32 @@ def validate_adapters(batch, evidence):
                 require(isinstance(method['body'], list) and (not method['body'] or method['httpMethod'] != 'GET'),
                         'only POST/PATCH carry a body')
                 for item in method['body']:
-                    keys(item, ('json', 'from', 'value'), ('json',))
+                    keys(item, ('json', 'from', 'value', 'now', 'list', 'items', 'differs'), ('json',))
                     require(isinstance(item['json'], str) and item['json'], 'json name required')
-                    require(('from' in item) != ('value' in item), 'body item needs exactly one of from/value')
+                    forms = [k for k in ('from', 'value', 'now', 'list', 'differs') if k in item]
+                    require(len(forms) == 1 and ('items' in item) == ('list' in item),
+                            'body item needs exactly one of from/value/now/list/differs')
+                    if 'now' in item:
+                        _now(item['now'])
+                        continue
+                    if 'list' in item:
+                        require(item['list'] in params and params[item['list']].startswith('List<')
+                                and params[item['list']][5:-1] in dtos and isinstance(item['items'], list) and item['items'],
+                                'body list needs a list parameter and items')
+                        elem = params[item['list']][5:-1]
+                        for sub in item['items']:
+                            keys(sub, ('json', 'from'), ('json', 'from'))
+                            alias, _, field = str(sub['from']).partition('.')
+                            require(isinstance(sub['json'], str) and sub['json'] and alias == 'item'
+                                    and _field_of(elem, field, dtos) in FIELD_TYPES, 'body list item needs json and item.<field>')
+                        continue
+                    if 'differs' in item:
+                        diff = item['differs']
+                        keys(diff, ('left', 'right', 'whenDifferent', 'whenSame'), ('left', 'right', 'whenDifferent', 'whenSame'))
+                        require(_ref(diff['left'], params, dtos) == _ref(diff['right'], params, dtos)
+                                and isinstance(diff['whenDifferent'], str) and isinstance(diff['whenSame'], str),
+                                'differs compares two same-type references and yields text')
+                        continue
                     if 'value' in item:
                         require(isinstance(item['value'], str) and item['value'], 'literal body value must be text')
                     else:
@@ -323,6 +466,12 @@ def validate_adapters(batch, evidence):
     return batch
 
 
+def limitations_accepted(batch):
+    """ports-flow whose every omitted behavior is an explicitly accepted, documented limitation (not a pending gap)."""
+    omitted = batch.get('omittedBehavior') or []
+    return batch.get('scope') == PORTS_FLOW and bool(omitted) and all(i.get('accepted') is True for i in omitted)
+
+
 def adapter_kinds(batch):
     ports = {p['id']: p['kind'] for p in batch.get('ports', ())}
     return sorted({ports[a['port']] for a in batch.get('adapters', ())})
@@ -335,6 +484,8 @@ def adapter_properties(batch):
     kinds = adapter_kinds(batch)
     if 'db' in kinds:
         out += [('bd.url', 'bdUrl', False), ('bd.user', 'bdUser', False), ('bd.password', 'bdPassword', True)]
+    if any('userKey' in h for a in batch.get('adapters', ()) for m in a['methods'] for h in m.get('headers', ())):
+        out.append(('rest.user.key', 'restUserKey', True))
     if 'rest' in kinds:
         for adapter in batch['adapters']:
             if ports[adapter['port']] == 'rest':
@@ -362,8 +513,20 @@ def maven_additions(batch):
     return out
 
 
-def validate(batch, features=frozenset()):
-    """Validate normalized functional spec; evidence uses source binding ids, e.g. ea#node."""
+def validate(batch, features=frozenset(), profile=PROFILE):
+    """Validate normalized functional spec; evidence uses source binding ids, e.g. ea#node.
+
+    profile selects the closed IR dialect: the default keeps the original profile unchanged;
+    PAYMENT_PROFILE accepts structure-only or the bounded SFTP flow and rejects every other scope/variant.
+    """
+    require(profile in PROFILES, f'unsupported batch profile {profile!r}')
+    payment = profile == PAYMENT_PROFILE
+    if payment:
+        require(isinstance(batch, dict) and 'variant' not in batch and batch.get('scope') in (None, STRUCTURE_ONLY),
+                'unsupported batch IR for this profile: only structure-only or the bounded SFTP/REST/file flow (no variant, '
+                'no ports-flow)')
+        require(features == PAYMENT_FEATURES, 'the payment profile needs its archetype feature modules '
+                '(rest-json-client, credential-decrypt-soap, sftp-transfer)')
     if isinstance(batch, dict) and batch.get('variant') == 'payment-sync-v1':
         import batch_payment_sync_model
         return batch_payment_sync_model.validate(batch)
@@ -373,7 +536,12 @@ def validate(batch, features=frozenset()):
     ports_flow = isinstance(batch, dict) and batch.get('scope') == PORTS_FLOW
     extra_keys = ('scope', 'omittedBehavior') if structure else (
         ('scope', 'omittedBehavior', 'dtos', 'ports', 'flow') if ports_flow else ())
-    keys(batch, base + extra_keys + (('adapters',) if ports_flow else ()), base + extra_keys)
+    extended = False
+    if payment and not structure:
+        import batch_shell_flow
+        extended = batch_shell_flow.is_extended(batch)
+    optional = ('adapters',) if ports_flow else (batch_shell_flow.TOP_KEYS if extended else ())
+    keys(batch, base + extra_keys + optional, base + extra_keys)
     require(batch['version'] == 1, 'unsupported IR version')
     require(isinstance(batch['sourceBindings'], list) and batch['sourceBindings'], 'source bindings required')
     bindings = set()
@@ -393,11 +561,12 @@ def validate(batch, features=frozenset()):
                 and r.split('#', 1)[0] in bindings and r.split('#', 1)[1].strip() for r in refs), 'bound evidence required')
 
     require(isinstance(batch['properties'], list), 'properties must be a list')
-    props, fields = {}, set(GENERIC_FIELDS) | (DECRYPT_FIELDS if decrypt else set())
+    props, fields = {}, set(GENERIC_FIELDS) | (DECRYPT_FIELDS if decrypt and not payment else set()) | (PAYMENT_FIELDS if payment else set())
     for prop in batch['properties']:
         keys(prop, ('key', 'field', 'secret', 'evidence'), ('key', 'field', 'secret', 'evidence'))
         key, field = prop['key'], identifier(prop['field'])
-        require(PROPERTY.fullmatch(str(key)) and key not in GENERIC_KEYS and key not in props, 'duplicate/invalid property key')
+        require(PROPERTY.fullmatch(str(key)) and key not in GENERIC_KEYS and key not in props
+                and not (payment and key in PAYMENT_KEYS), 'duplicate/invalid property key')
         require(field not in fields and isinstance(prop['secret'], bool), 'duplicate field or missing secret classification')
         evidence(prop)
         props[key] = prop
@@ -428,11 +597,13 @@ def validate(batch, features=frozenset()):
         require(outcomes['generalFailure'] in ('idt1', 'idt2', 'idt3'), 'unsupported outcome property group')
         return batch
 
-    require(isinstance(batch['connections'], list) and batch['connections'], 'SFTP connections required')
+    require(isinstance(batch['connections'], list) and (batch['connections'] or extended), 'SFTP connections required')
     connections = set()
     for conn in batch['connections']:
-        keys(conn, ('id', 'username', 'host', 'port', 'password', 'credentialMode', 'evidence'),
+        keys(conn, ('id', 'username', 'host', 'port', 'password', 'credentialMode', 'evidence') + (('idTransaccion',) if extended else ()),
              ('id', 'username', 'host', 'port', 'password', 'credentialMode', 'evidence'))
+        require('idTransaccion' not in conn or conn['credentialMode'] == 'decrypted-soap',
+                'connection idTransaccion only applies to decrypted-soap connections')
         name = identifier(conn['id'])
         require(name not in connections, 'duplicate connection')
         connections.add(name)
@@ -450,6 +621,9 @@ def validate(batch, features=frozenset()):
     for key in ('success', 'sftpFailure', 'generalFailure'):
         require(outcomes[key] in ('idf0', 'idf1', 'idt1', 'idt2', 'idt3'), 'unsupported outcome property group')
 
+    if extended:
+        return batch_shell_flow.validate(batch, {'evidence': evidence, 'props': props, 'connections': connections, 'features': features})
+
     seen, connected, used = set(), set(), set()
     def walk(steps, lists, in_loop=False):
         require(isinstance(steps, list) and steps, 'nonempty explicit steps required')
@@ -462,7 +636,8 @@ def validate(batch, features=frozenset()):
                      'for-each': {'list', 'steps'},
                      'download': {'connection', 'remoteDirectory', 'filename', 'localDirectory', 'onFailure'},
                      'upload': {'connection', 'localDirectory', 'remoteDirectory', 'filename', 'onFailure'}}
-            require(kind in extra, f'unsupported step kind {kind!r}')
+            require(kind in extra, f'unsupported step kind {kind!r}' + (
+                ' for this profile: REST/other flow steps are outside the bounded IR (stop; never invented)' if payment else ''))
             keys(step, common | extra[kind], common | extra[kind])
             name = identifier(step['id'])
             require(name not in seen, 'duplicate step id')

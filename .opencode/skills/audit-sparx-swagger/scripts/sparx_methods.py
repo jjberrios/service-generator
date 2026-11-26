@@ -14,7 +14,6 @@ PARSE_SPARX = Path(__file__).resolve().parents[2] / 'parse-sparx' / 'scripts'
 sys.path.insert(0, str(PARSE_SPARX))
 import resolve_target_authority as ra  # noqa: E402
 
-METHOD_NAME = re.compile(r'^([A-Z]+)-(/.*)$')
 INVOCA_LINK = re.compile(r'<a href="([^"]+\.htm)">([^<]+)</a>\s*<br\s*/>\s*Actividad\s*«Invoca»')
 INACTIVE_STATES = {'eliminado', 'obsoleto', 'deprecado', 'historico', 'baja', 'retirado', 'inactivo'}
 
@@ -36,8 +35,8 @@ def collect(authority: dict, repo: Path) -> list[dict]:
     rows = list(branch.get('sparxOnlyMethods') or []) + [op['sparxMethod'] for op in branch['operations'] if op.get('sparxMethod')]
     methods = []
     for row in rows:
-        match = METHOD_NAME.match(row['name'])
-        if not match:
+        route = ra.method_route(row['name'])
+        if not route:
             continue
         page = row['page'].replace('\\', '/')
         meta = ra.page_metadata(page, root)
@@ -52,6 +51,6 @@ def collect(authority: dict, repo: Path) -> list[dict]:
                 invokers.append({'name': label.strip(), 'page': target_page, 'guid': element['guid'] if element else None,
                                  'ownerService': owner['name'] if owner else None,
                                  'ownedByTargetService': bool(owner and owner['name'] == authority['target']['name'])})
-        methods.append({'method': match.group(1), 'path': match.group(2), 'name': row['name'], 'guid': row.get('guid') or meta.get('uuid'), 'page': page,
+        methods.append({'method': route[0], 'path': route[1], 'name': row['name'], 'guid': row.get('guid') or meta.get('uuid'), 'page': page,
                         'pageSha256': meta.get('sha256'), 'status': meta.get('status'), 'lifecycle': lifecycle(meta.get('status')), 'invokedVia': invokers})
     return sorted(methods, key=lambda m: (m['path'], m['method']))

@@ -19,7 +19,9 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(1, str(SCRIPT_DIR.parents[1] / "service-workspace" / "scripts"))
 import extract_endpoint_detail as ed  # noqa: E402
+import sandbox_paths as sp  # noqa: E402
 import resolve_target_authority as ra  # noqa: E402
 
 REQUEST_PARTS = {"headerrequest", "header", "headers", "path", "query", "body"}
@@ -70,7 +72,9 @@ def main() -> int:
     import yaml
 
     repo = Path.cwd().resolve()
-    root = (repo / args.source_root).resolve()
+    root = sp.resolve(repo / args.source_root, repo)   # under the working tree (runner links kept); None when it escapes
+    if root is None:
+        raise SystemExit("source root escapes the repository")
     authority = yaml.safe_load(args.authority.read_bytes())
     if authority["selection"]["status"] != "resolved":
         raise SystemExit("authority is ambiguous; refusing to extract")

@@ -4,7 +4,7 @@ import json
 import re
 import yaml
 
-from batch_shell_contract import PROFILE, GENERIC_KEYS, features_of, require, validate, adapter_properties, adapter_kinds
+from batch_shell_contract import PROFILE, PROFILES, PAYMENT_PROFILE, PAYMENT_KEYS, GENERIC_KEYS, features_of, require, validate, adapter_properties, adapter_kinds, limitations_accepted
 import batch_shell_plan as planner
 from artifact_reads import load_yaml, reuse_preparation
 
@@ -34,8 +34,11 @@ def decrypt_used(batch):
     return any(c['credentialMode'] == 'decrypted-soap' for c in batch['connections'])
 
 
-def required_keys(batch):
-    return (sorted(GENERIC_KEYS | (set(WS_KEYS) if decrypt_used(batch) else set()))
+def required_keys(batch, profile=None):
+    # The payment template binds the SOAP decrypt and REST timeout keys unconditionally in PropertiesExterno.
+    technical = (GENERIC_KEYS | PAYMENT_KEYS) if profile == PAYMENT_PROFILE else (
+        GENERIC_KEYS | (set(WS_KEYS) if decrypt_used(batch) else set()))
+    return (sorted(technical)
             + [p['key'] for p in batch['properties']] + [p['key'] for p in adapter_properties(batch)])
 
 
@@ -50,12 +53,12 @@ def documented_defaults(batch):
     return {}
 
 
-def property_records(batch):
+def property_records(batch, profile=None):
     declared = {p['key']: p for p in batch['properties']}
     adapters_keys = {p['key'] for p in adapter_properties(batch)}
     secrets, defaults = secret_keys(batch), documented_defaults(batch)
     records = []
-    for key in required_keys(batch):
+    for key in required_keys(batch, profile):
         secret = key in secrets
         default = defaults.get(key) if not secret else None
         record = {'key': key, 'secret': secret, 'value': default if default is not None else ''}
@@ -71,16 +74,40 @@ def property_records(batch):
     return records
 
 
-def config_source(batch):
+def config_source(batch, profile=None):
     lines = ['# Configuracion externa del batch. Completar los valores del entorno; no versionar secretos.']
-    for prop in sorted(property_records(batch), key=lambda p: p['key']):
+    for prop in sorted(property_records(batch, profile), key=lambda p: p['key']):
         if prop['secret']:
             lines.append('# secreta: definir fuera del control de versiones')
         lines.append(prop['key'] + '=' + str(prop['value']))
     return '\n'.join(lines) + '\n'
 
 
+def payment_readme(text, batch):
+    """The payment README is static apart from the description marker; service keys are appended."""
+    marker = '<!-- La descripcion funcional la completa el generador desde la especificacion (Sparx). -->'
+    require(marker in text, 'payment README description marker missing')
+    if structure_only(batch):
+        omitted = '\n'.join(f"- {i['id']}: {i['description']}" for i in batch['omittedBehavior'])
+        description = ('Proceso batch del que solo se ha generado la estructura (plantilla del arquetipo, clase principal, servicio, '
+                       'propiedades externas y prueba unitaria). El comportamiento funcional NO esta implementado y la ejecucion '
+                       'registra el resultado de fallo configurado en lugar de simular exito. Comportamiento omitido segun la '
+                       'especificacion (Sparx):\n\n' + omitted)
+    else:
+        steps = ', '.join(f"{s['kind']} ({s['id']})" for s in batch['steps'] + batch.get('finalSteps', []))
+        description = ('Proceso batch que ejecuta, en orden, los pasos: ' + steps + '. El flujo se obtiene de la especificacion '
+                       'funcional (Sparx) y cada paso cita su evidencia en el registro de supuestos del workspace.')
+    text = text.replace(marker, description)
+    if batch['properties']:
+        text = text.rstrip('\n') + '\n\n## Claves propias del servicio\n\n' + '\n'.join(
+            f"- `{p['key']}`" + (' (secreta: valor cifrado)' if p['secret'] else '') for p in batch['properties']) + '\n'
+    return text
+
+
 def fill_readme(text, batch, plan):
+    profile = plan['plan']['profile']
+    if profile == PAYMENT_PROFILE:
+        return payment_readme(text, batch)
     if batch.get('variant') == 'payment-sync-v1':
         import batch_payment_sync_java as payment
         return payment.readme(text, batch, plan)
@@ -140,6 +167,9 @@ def check_quality(result, plan, batch):
         require('sonar.exclusions' not in text and 'sonar.coverage.exclusions' not in text, 'Sonar exclusions are forbidden (SH-D-020)')
     main_prefix = 'src/main/java/'
     classes = {p: Path(p).stem for p in result if p.startswith(main_prefix) and p.endswith('.java')}
+    if plan['plan']['profile'] == PAYMENT_PROFILE:
+        # Archetype-shipped technical modules (REST client, SOAP proxy, SFTP) are always-on by archetype decision (PSH-P-011/012).
+        classes = {p: n for p, n in classes.items() if result[p][0] != 'batch-archetype-template'}
     texts = {p: t for p, (_, t) in result.items() if p.startswith('src/main/')}
     roots = {plan['templateParameters']['MAIN_CLASS'], plan['templateParameters']['SERVICE_INTERFACE'] + 'Impl'}
     for path, name in classes.items():
@@ -186,6 +216,44 @@ def ports_flow(batch):
     return batch.get('scope') == 'ports-flow'
 
 
+def extended_flow(plan, batch):
+    """REST/SOAP/file flow dialect, only for the payment profile (the original profile never reaches it)."""
+    import batch_shell_flow
+    return plan['plan']['profile'] == PAYMENT_PROFILE and batch.get('scope') is None and batch_shell_flow.is_extended(batch)
+
+
+INJECT_HELPER = ['  private static void inject(Object target, String name, Object value) throws Exception {',
+                 '    java.lang.reflect.Field field = target.getClass().getDeclaredField(name);',
+                 '    field.setAccessible(true);', '    field.set(target, value);', '  }', '']
+
+
+def payment_structure_test_source(plan, batch):
+    """Payment archetype test convention: JUnit4 + programmatic Mockito mocks, no runner (PSH-P-009)."""
+    v = plan['templateParameters']
+    package, impl = v['BASE_PACKAGE'], v['SERVICE_INTERFACE'] + 'Impl'
+    group = batch['outcomes']['generalFailure']
+    lines = [f'package {package}.service;', '', 'import org.apache.log4j.Appender;', 'import org.apache.log4j.Logger;',
+             'import org.apache.log4j.spi.LoggingEvent;', 'import org.junit.After;', 'import org.junit.Assert;',
+             'import org.junit.Before;', 'import org.junit.Test;', 'import org.mockito.ArgumentCaptor;',
+             'import static org.mockito.Mockito.atLeastOnce;', 'import static org.mockito.Mockito.mock;',
+             'import static org.mockito.Mockito.verify;', f'import {package}.util.PropertiesExterno;', '',
+             f'public class {impl}Test {{', f'  private {impl} service;', '  private Appender appender;', '',
+             *INJECT_HELPER, '  @Before', '  public void setUp() throws Exception {',
+             '    PropertiesExterno externalProperties = new PropertiesExterno();',
+             f'    externalProperties.{group}Codigo = "{group}_code";', f'    externalProperties.{group}Mensaje = "{group}_message";',
+             f'    service = new {impl}();', '    inject(service, "externalProperties", externalProperties);',
+             '    appender = mock(Appender.class);', f'    Logger.getLogger({impl}.class).addAppender(appender);', '  }', '',
+             '  @After', '  public void tearDown() {', f'    Logger.getLogger({impl}.class).removeAppender(appender);', '  }', '',
+             '  @Test', '  public void run_cuandoComportamientoNoImplementado_noDebeSimularExito() {',
+             '    service.run("[idTx=test]", "test");',
+             '    ArgumentCaptor<LoggingEvent> logs = ArgumentCaptor.forClass(LoggingEvent.class);',
+             '    verify(appender, atLeastOnce()).doAppend(logs.capture());',
+             '    boolean found = false;', '    for (LoggingEvent event : logs.getAllValues()) {',
+             f'      found = found || event.getRenderedMessage().contains("{group}_code");', '    }',
+             f'    Assert.assertTrue("{group}_code", found);', '  }', '}', '']
+    return '\n'.join(lines)
+
+
 def structure_service_source(plan, batch):
     values = plan['templateParameters']
     package, interface = values['BASE_PACKAGE'], values['SERVICE_INTERFACE']
@@ -216,6 +284,8 @@ def structure_service_source(plan, batch):
 
 
 def structure_test_source(plan, batch):
+    if plan['plan']['profile'] == PAYMENT_PROFILE:
+        return payment_structure_test_source(plan, batch)
     v = plan['templateParameters']
     package, impl = v['BASE_PACKAGE'], v['SERVICE_INTERFACE'] + 'Impl'
     group = batch['outcomes']['generalFailure']
@@ -244,10 +314,13 @@ def structure_test_source(plan, batch):
 
 
 def service_source(plan):
-    values, batch = plan['templateParameters'], validate(plan['batch'], features_of(plan['technicalProfile']))
+    values, batch = plan['templateParameters'], validate(plan['batch'], features_of(plan['technicalProfile']), plan['plan']['profile'])
     if batch.get('variant') == 'payment-sync-v1':
         import batch_payment_sync_java as payment
         return payment.service_source(plan)
+    if extended_flow(plan, batch):
+        import batch_shell_flow_java as flow_java
+        return flow_java.service_source(plan, batch)
     if ports_flow(batch):
         import batch_ports_flow as pf
         return pf.service_source(plan, batch)
@@ -326,12 +399,13 @@ def service_source(plan):
         lines += [f'      if ({conn(c["id"])} != null) {{', f'        {conn(c["id"])}.disconnect();', '      }']
     lines += ['      logger.info(MessageFormat.format(Constantes.TIPO_TOTAL_PROCESO, msjTrx, System.currentTimeMillis() - tiempoInicio));',
               '      logger.info(MessageFormat.format(Constantes.FIN_METODO, msjTrx, nomMetodoActual));', '    }', '  }', '']
+    payment = plan['plan']['profile'] == PAYMENT_PROFILE
     decrypting = False
     for c in batch['connections']:
         port = 'Integer.parseInt(' + props[c['port']] + ')'
         if c['credentialMode'] == 'decrypted-soap':
             decrypting = True
-            lines += [f'  protected SFTPConnectionManager crearConexion{c["id"]}(String msjTrx) throws SFTPException, WSException {{',
+            lines += [f'  protected SFTPConnectionManager crearConexion{c["id"]}(String msjTrx) throws {"Exception" if payment else "SFTPException, WSException"} {{',
                       f'    DesencriptarResponse credenciales = desencriptarCredenciales(msjTrx, {props[c["username"]]}, {props[c["password"]]});',
                       '    try {',
                       f'      return new SFTPConnectionManager(msjTrx, credenciales.getUsuarioAplicacion(), {props[c["host"]]}, {port}, credenciales.getClave());',
@@ -341,7 +415,20 @@ def service_source(plan):
             lines += [f'  protected SFTPConnectionManager crearConexion{c["id"]}(String msjTrx) throws SFTPException {{',
                       '    try {', f'      return new SFTPConnectionManager(msjTrx, {args});', '    } catch (Exception e) {',
                       '      ' + fail(), '    }', '  }', '']
-    if decrypting:
+    if decrypting and payment:
+        # The payment proxy has no WSException: it only wraps the SOAP call; the result code is interpreted here.
+        lines += ['  protected DesencriptarResponse desencriptarCredenciales(String msjTrx, String usuarioCifrado, String claveCifrada) throws Exception {',
+                  '    DesencriptarRequest request = new DesencriptarRequest();',
+                  '    request.setIdTransaccion(msjTrx);',
+                  '    request.setCodigoAplicacion(externalProperties.propCodigoAplicacion);',
+                  '    request.setUsuarioAplicacionEncriptado(usuarioCifrado);',
+                  '    request.setClaveEncriptado(claveCifrada);',
+                  '    DesencriptarResponse response = ebsConsultaClavesWSService.desencriptar(msjTrx, request);',
+                  '    if (response == null || !Constantes.WS_EXITO.equals(response.getCodigoResultado())) {',
+                  '      throw new IllegalStateException("Descifrado de credenciales fallido: " + (response == null ? null : response.getCodigoResultado()));',
+                  '    }',
+                  '    return response;', '  }', '']
+    elif decrypting:
         lines += ['  protected DesencriptarResponse desencriptarCredenciales(String msjTrx, String usuarioCifrado, String claveCifrada) throws WSException {',
                   '    DesencriptarRequest request = new DesencriptarRequest();',
                   '    request.setIdTransaccion(msjTrx);',
@@ -355,12 +442,13 @@ def service_source(plan):
                   '    return response;', '  }', '']
     imports = ['import pe.com.claro.eai.ebs.operaciones.consultaclaves.DesencriptarRequest;',
                'import pe.com.claro.eai.ebs.operaciones.consultaclaves.DesencriptarResponse;',
-               f'import {package}.proxy.EbsConsultaClavesWSService;', f'import {package}.exception.WSException;'] if decrypting else []
+               f'import {package}.proxy.EbsConsultaClavesWSService;'] + ([] if payment else [f'import {package}.exception.WSException;']) if decrypting else []
     if decrypting:
         at = lines.index(f'import {package}.exception.SFTPException;') + 1
         lines[at:at] = imports
         at = lines.index('  private PropertiesExterno externalProperties;') + 1
         lines[at:at] = ['  @Autowired', '  private EbsConsultaClavesWSService ebsConsultaClavesWSService;']
+    if decrypting and not payment:
         at = lines.index('    } catch (Exception e) {')
         lines[at:at] = ['    } catch (WSException e) {',
                         f'      logger.error(msjTrx + "[" + e.getCodigo() + "] " + e.getMensaje(), e);',
@@ -374,6 +462,9 @@ def test_source(plan):
     if batch.get('variant') == 'payment-sync-v1':
         import batch_payment_sync_tests as payment
         return payment.service_test(plan)
+    if extended_flow(plan, batch):
+        import batch_shell_flow_tests as flow_tests
+        return flow_tests.test_source(plan, batch)
     if ports_flow(batch):
         import batch_ports_flow as pf
         return pf.test_source(plan, batch)
@@ -392,9 +483,24 @@ def test_source(plan):
              '  @Spy', '  private PropertiesExterno externalProperties = new PropertiesExterno();',
              '  @Spy', '  @InjectMocks', f'  private {impl} service = new {impl}();',
              '  @Mock', '  private Appender appender;']
-    for c in batch['connections']:
-        lines += ['  @Mock', f'  private SFTPConnectionManager conn_{c["id"]};']
-    lines += ['  @Before', '  public void setUp() throws Exception {']
+    payment = plan['plan']['profile'] == PAYMENT_PROFILE
+    if payment:
+        # Payment archetype convention (PSH-P-009): programmatic mocks, no runner, reflection injection.
+        lines = [f'package {package}.service;', '', 'import org.junit.After;', 'import org.junit.Assert;', 'import org.junit.Before;',
+                 'import org.junit.Test;', 'import org.mockito.ArgumentCaptor;',
+                 *['import static org.mockito.Mockito.' + name + ';' for name in ('doReturn', 'doThrow', 'when', 'verify', 'anyString', 'atLeastOnce', 'never', 'mock', 'spy')],
+                 'import org.apache.log4j.Appender;', 'import org.apache.log4j.Logger;', 'import org.apache.log4j.spi.LoggingEvent;',
+                 f'import {package}.util.PropertiesExterno;', f'import {package}.util.SFTPConnectionManager;', f'import {package}.util.Constantes;',
+                 '', f'public class {impl}Test {{', '  private PropertiesExterno externalProperties = new PropertiesExterno();',
+                 f'  private {impl} service;', '  private Appender appender = mock(Appender.class);',
+                 *[f'  private SFTPConnectionManager conn_{c["id"]} = mock(SFTPConnectionManager.class);' for c in batch['connections']],
+                 '', *INJECT_HELPER, '  @Before', '  public void setUp() throws Exception {',
+                 f'    {impl} target = new {impl}();', '    inject(target, "externalProperties", externalProperties);',
+                 '    service = spy(target);']
+    else:
+        for c in batch['connections']:
+            lines += ['  @Mock', f'  private SFTPConnectionManager conn_{c["id"]};']
+        lines += ['  @Before', '  public void setUp() throws Exception {']
     for group in ('idf0', 'idf1', 'idt1', 'idt2', 'idt3'):
         lines += [f'    externalProperties.{group}Codigo = "{group}_code";', f'    externalProperties.{group}Mensaje = "{group}_message";']
     lines += [f'    Logger.getLogger({impl}.class).addAppender(appender);']
@@ -460,7 +566,7 @@ def test_source(plan):
 
 
 def render_project(plan, repo):
-    values, batch = plan['templateParameters'], validate(plan['batch'], features_of(plan['technicalProfile']))
+    values, batch = plan['templateParameters'], validate(plan['batch'], features_of(plan['technicalProfile']), plan['plan']['profile'])
     root = repo / plan['inputs']['archetype']['path'] / 'template'
     result = {}
     for entry in plan['files']['generate']:
@@ -497,7 +603,7 @@ def render_project(plan, repo):
                 require(text.count('</dependencies>') == 1, 'pom must have exactly one dependencies block')
                 text = text.replace('   </dependencies>', deps + '   </dependencies>')
         elif ct == 'batch-config':
-            text = config_source(batch)
+            text = config_source(batch, plan['plan']['profile'])
         elif ct == 'batch-service':
             text = service_source(plan)
         elif ct == 'batch-unit-test':
@@ -519,7 +625,7 @@ def render_project(plan, repo):
             import batch_adapters as ba
             stem = Path(path).stem
             if ct == 'batch-support':
-                text = {'ConexionBd': ba.conexion_bd_source, 'RestClienteHttp': ba.rest_cliente_source}[stem](plan)
+                text = (ba.rest_cliente_source(plan, batch) if stem == 'RestClienteHttp' else ba.conexion_bd_source(plan))
             else:
                 port = next(p for p in batch['ports'] if p['id'] + 'ImplTest' == stem)
                 text = ba.adapter_test_source(plan, batch, port)
@@ -549,7 +655,9 @@ def _materialize_checked(repo, service, dry_run=False):
         artifact_raw = {name: (ws.dir / name).read_bytes() for name in (
             'service-spec.yml', 'full-planning-input.yml', 'generation-parameters.yml',
             'service-generation-state.yml')}
-        require(plan['plan'] == {'version': 3, 'mode': 'full', 'profile': PROFILE}, 'wrong plan version/mode/profile')
+        require(plan['plan'] == {'version': 3, 'mode': 'full', 'profile': plan['plan'].get('profile')}
+                and plan['plan'].get('profile') in PROFILES, 'wrong plan version/mode/profile')
+        profile = plan['plan']['profile']
         inputs = plan['inputs']
         for key, filename, hashkey in (('serviceSpec', 'service-spec.yml', 'artifactSha256'),
                                        ('planningInput', 'full-planning-input.yml', 'sha256'),
@@ -578,7 +686,7 @@ def _materialize_checked(repo, service, dry_run=False):
             return [{k: v for k, v in e.items() if k != 'action'} for e in p['files']['generate']]
         require(inventory(plan) == inventory(expected), 'unplanned or missing component')
         params = load_yaml(artifact_raw['generation-parameters.yml'])
-        require(params == {'parameters': {'version': 2, 'profile': PROFILE}, 'values': plan['templateParameters']}, 'parameter conflict')
+        require(params == {'parameters': {'version': 2, 'profile': profile}, 'values': plan['templateParameters']}, 'parameter conflict')
         rendered = reuse_preparation('batch-render', preparation_key,
                                     lambda: render_project(plan, repo))
         output = repo / cfg['target']['output_directory']
@@ -606,7 +714,7 @@ def _materialize_checked(repo, service, dry_run=False):
                            'archetypeFingerprint': inputs['archetype']['fingerprint']},
                 'fileInventory': rows, 'payloadTreeSha256': tree_hash, 'unsupportedComponents': []}
     changed = sorted(changed_payload)
-    report = {'schemaVersion': 1, 'materializer': VERSION, 'service': service, 'profile': PROFILE, 'status': 'ports-flow-incomplete' if ports_flow(plan['batch']) else ('structure-only-incomplete' if structure_only(plan['batch']) else 'complete'),
+    report = {'schemaVersion': 1, 'materializer': VERSION, 'service': service, 'profile': profile, 'status': 'ports-flow-incomplete' if ports_flow(plan['batch']) and not limitations_accepted(plan['batch']) else ('structure-only-incomplete' if structure_only(plan['batch']) else 'complete'),
               'written': changed, 'unchanged': sorted(set(payload) - set(changed)), 'dryRun': dry_run,
               'payloadTreeSha256': tree_hash, 'manifestSha256': fm.sha(dump(manifest)), 'unsupported': [],
               'validation': {'maven': 'not-run', 'compilation': 'not-verified', 'tests': 'not-run',
@@ -622,7 +730,7 @@ def _materialize_checked(repo, service, dry_run=False):
             'generation inputs changed during preparation; retry from current inputs')
     # Manifest is guarded too. Excluded local environment files are never enumerated/read.
     publish(output, ws.dir, payload, dump(manifest))
-    properties = {'schemaVersion': 1, 'service': service, 'keys': property_records(plan['batch'])}
+    properties = {'schemaVersion': 1, 'service': service, 'keys': property_records(plan['batch'], profile)}
     trace = {'schemaVersion': 1, 'service': service, 'tests': [
         {'method': 'run_cuandoFlujoExitoso_debeCerrarConexiones', 'evidence': plan['batch']['sourceBindings'], 'status': 'generated-not-executed'},
         {'method': 'run_cuandoFallaConexion_noDebePropagar', 'source': 'archetype-error-lifecycle', 'status': 'generated-not-executed'}],
@@ -630,7 +738,7 @@ def _materialize_checked(repo, service, dry_run=False):
     test_text = test_source(plan)
     import re
     trace['tests'] = [{'method': method, 'source': 'normalized-Sparx-and-archetype', 'evidence': plan['batch']['sourceBindings'],
-                       'status': 'generated-not-executed'} for method in re.findall(r'public void (run_\w+)\(', test_text)]
+                       'status': 'generated-not-executed'} for method in re.findall(r'public void ((?:run|helper)_\w+)\(', test_text)]
     trace['limitations'] = ['No network, credential-decryption or real Spring/runtime tests are generated.']
     assumptions = [{'port': a['port'], 'method': m['name'], 'status': 'assumed-validate-against-real-system',
                     'detail': {k: v for k, v in m.items() if k not in ('evidence', 'name')}, 'evidence': m['evidence']}
@@ -638,6 +746,8 @@ def _materialize_checked(repo, service, dry_run=False):
     register = {'schemaVersion': 1, 'service': service, 'materializer': VERSION, 'assumptions': assumptions,
                 'mavenAdditions': plan.get('mavenAdditions', []),
                 'rules': {'owner': 'Sparx', 'sourceBindings': plan['batch']['sourceBindings'], 'steps': plan['batch']['steps'],
+                          'finalSteps': plan['batch'].get('finalSteps', []), 'variables': plan['batch'].get('variables', []),
+                          'failureAssignments': plan['batch'].get('failureAssignments', []),
                           'omittedBehavior': plan['batch'].get('omittedBehavior', [])},
                  'technicalBaseline': plan['inputs']['archetype'], 'limitations': plan['limitations']}
     if plan['batch'].get('variant') == 'payment-sync-v1':
@@ -654,7 +764,7 @@ def _materialize_checked(repo, service, dry_run=False):
         jacoco = [ET.tostring(p, encoding='unicode') for p in pom.findall('.//m:plugin', ns)
                   if p.findtext('m:artifactId', namespaces=ns) == 'jacoco-maven-plugin']
         fm.write_atomic(ws.dir / 'coverage-scope.yml', dump({
-            'schemaVersion': 2, 'service': service, 'profile': PROFILE,
+            'schemaVersion': 2, 'service': service, 'profile': profile,
             'payloadTreeSha256': tree_hash, 'jacocoConfiguration': jacoco,
             'generatedTests': sum(len(re.findall(r'@Test(?:\([^)]*\))?\s+public void ', text))
                                   for path, (_, text) in rendered.items() if path.startswith('src/test/java/')),

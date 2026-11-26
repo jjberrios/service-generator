@@ -199,9 +199,11 @@ class Workspace:
     def set_state(self, **fields) -> dict:
         return self._update_state(lambda state: state.update({'targetService': self.service, **fields}))
 
-    def refresh_gate(self) -> dict:
-        """Evaluate the consistency gate and mirror the outcome in the checkpoint (BLOCKED_BY_INCONSISTENCIES, ...)."""
-        result = gate.evaluate(self.dir, self.repo, self.service)
+    def refresh_gate(self, evaluate=None) -> dict:
+        """Evaluate the consistency gate and mirror the outcome in the checkpoint (BLOCKED_BY_INCONSISTENCIES, ...).
+
+        `evaluate` may be a content-hash cached evaluation (stage_cache) of exactly gate.evaluate; it never relaxes the decision."""
+        result = evaluate() if evaluate else gate.evaluate(self.dir, self.repo, self.service)
         if result['status'] == gate.CLEARED:
             fields = {'consistencyGate': {'status': gate.CLEARED, 'evaluationHash': result['evaluationHash'], 'evaluatedAt': result['evaluatedAt']}}
             def update(state):
@@ -233,9 +235,10 @@ class Workspace:
             state['completedPhases'] = done
         return self._update_state(update)
 
-    def resume(self) -> dict:
-        """Resuming never trusts the stored checkpoint: the gate is recomputed and a blocked service stays blocked."""
-        result = self.refresh_gate()
+    def resume(self, evaluate=None) -> dict:
+        """Resuming never trusts the stored checkpoint: the gate is recomputed (or reused only when every consumed file is byte-identical)
+        and a blocked service stays blocked."""
+        result = self.refresh_gate(evaluate)
         return {'resumable': result['status'] == gate.CLEARED, 'gate': result}
 
 
@@ -323,37 +326,53 @@ def skill_of(script: Path) -> str | None:
     return parts[parts.index('skills') + 1] if 'skills' in parts else None
 
 
-def run_script(ws: Workspace, script: Path, args: list[str], *, timeout: float = 900) -> subprocess.CompletedProcess:
-    """Run in a unique sandbox; timeout is seconds, explicitly bounded to [1, 86400].
-
-    Does not authorize Maven or concurrent canonical artifact writers. Scripts
-    writing the same canonical artifacts must still be scheduled serially.
-    """
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 1 <= timeout <= 86400:
-        raise WorkspaceError('runner timeout must be finite seconds in [1, 86400]')
+def check_runnable(ws: Workspace, script: Path) -> Path:
     script = Path(script).resolve()
     allowed = (ws.repo / '.opencode/skills').resolve()
     if (not script.is_relative_to(allowed) or script.parent.name != 'scripts' or script.suffix != '.py'
             or script.name in ('review_cli.py', 'decision_reviews.py')):
         raise WorkspaceError('runner accepts pipeline skill scripts only; manual review is a separate user operation')
-    if skill_of(script) in POST_GATE_SKILLS:
+    return script
+
+
+def run_script(ws: Workspace, script: Path, args: list[str], *, timeout: float = 900, trace_file: str | None = None,
+               on_box=None, gate_checked: bool = False) -> subprocess.CompletedProcess:
+    """Run in a unique sandbox; timeout is seconds, explicitly bounded to [1, 86400].
+
+    Does not authorize Maven or concurrent canonical artifact writers. Scripts
+    writing the same canonical artifacts must still be scheduled serially.
+    `trace_file` runs the script under stage_trace (content-hash stage reuse);
+    `gate_checked` only skips the duplicate check when the caller has just
+    verified the gate for this same invocation.
+    """
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 1 <= timeout <= 86400:
+        raise WorkspaceError('runner timeout must be finite seconds in [1, 86400]')
+    script = check_runnable(ws, script)
+    if skill_of(script) in POST_GATE_SKILLS and not gate_checked:
         gate.check_cleared(ws.dir, ws.repo, ws.service)
     ws.ensure()
     phase = ws.state().get('currentPhase')
     run_id = uuid.uuid4().hex
     box = safe_path(ws.repo, (SANDBOXES / ws.service / run_id).as_posix())
     box.mkdir(parents=True)
+    if on_box is not None:
+        on_box(box)
     started = time.monotonic()
     metadata = {'schemaVersion': 1, 'runId': run_id, 'phase': phase if phase in PHASES else None,
                 'command': script.name, 'skill': skill_of(script), 'timeoutSeconds': timeout,
                 'exitCode': None, 'outcome': 'error'}
     process = None
     try:
-        for name, target in (('.factory', ws.dir), ('input', ws.repo / 'input'), ('archetypes', ws.repo / 'archetypes'), ('output', ws.repo / 'output'), ('.opencode', ws.repo / '.opencode')):
+        import sandbox_paths
+        targets = {'.factory': ws.dir, 'input': ws.repo / 'input', 'archetypes': ws.repo / 'archetypes', 'output': ws.repo / 'output', '.opencode': ws.repo / '.opencode'}
+        for name in sandbox_paths.RUNNER_LINKS:   # the containment helper trusts exactly these runner links
+            target = targets[name]
             if name == 'output':
                 target.mkdir(parents=True, exist_ok=True)
             make_link(box / name, target)
         command = [sys.executable, str(script), *args]
+        if trace_file:
+            command = [sys.executable, str(Path(__file__).resolve().parent / 'stage_trace.py'), trace_file, str(script), *args]
         options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
         process = subprocess.Popen(command, cwd=box, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
         try:

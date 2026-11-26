@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 
 import build_implementation_plan as base
-from batch_shell_contract import PROFILE, STRUCTURE_ONLY, PORTS_FLOW, identifier, require, validate, features_of, adapter_kinds, maven_additions
+from batch_shell_contract import PROFILE, PROFILES, PAYMENT_PROFILE, STRUCTURE_ONLY, PORTS_FLOW, identifier, require, validate, features_of, adapter_kinds, maven_additions
 
 TOKEN = re.compile(r'@@([A-Z][A-Z0-9_]*)@@')
 
@@ -57,11 +57,13 @@ def build(repo, spec, cfg):
     yaml = base.yaml_module()
     arch, _ = base.read_yaml(arch_root / 'archetype.yml', repo, yaml)
     generation, identity = arch.get('generation', {}), arch.get('identity', {})
+    profile = generation.get('profile')
+    require(profile in PROFILES and identity.get('profile') == 'batch-shell', 'archetype profile mismatch')
     features = features_of(generation)
     unsupported = [m['id'] for m in generation.get('featureModules', ()) if isinstance(m, dict)
                    and m.get('defaultEnabled') is True and m['id'] not in features]
     require(not unsupported, f'archetype feature modules not implemented by this backend: {unsupported}')
-    batch = validate(spec.get('batch'), features)
+    batch = validate(spec.get('batch'), features, profile)
     modes = {c['credentialMode'] for c in batch['connections']}
     def inactive(module):
         when = module.get('enabledWhen')
@@ -76,7 +78,6 @@ def build(repo, spec, cfg):
              'prunedPropertiesFields': sorted(f for m in unused for f in (m.get('prune') or {}).get('propertiesFields', ())),
              'prunedLines': sorted(({'template': l['template'], 'text': l['text']} for m in unused
                                     for l in (m.get('prune') or {}).get('lines', ())), key=lambda l: (l['template'], l['text']))}
-    require(generation.get('profile') == PROFILE and identity.get('profile') == 'batch-shell', 'archetype profile mismatch')
     require(identity.get('approved') is True and identity.get('generationEnabled') is True, 'archetype not approved/enabled for generation')
     platform = arch.get('platform') or {}
     require(platform.get('java') == '1.8' and platform.get('springBoot') == 'not-used'
@@ -156,7 +157,7 @@ def build(repo, spec, cfg):
         entries.append({'path': path, 'action': 'update' if (repo / target['output_directory'] / path).exists() else 'create', 'componentType': ct})
     entries.append(entry(f"config/{values['PROPERTIES_FILE_BASENAME']}.properties", 'batch-config'))
     require(len({e['path'] for e in entries}) == len(entries), 'planned path collision')
-    return {'plan': {'version': 3, 'mode': 'full', 'profile': PROFILE},
+    return {'plan': {'version': 3, 'mode': 'full', 'profile': profile},
             'service': {'name': service, 'profile': 'batch-shell', 'basePackage': values['BASE_PACKAGE'], 'outputDirectory': target['output_directory']},
             'inputs': {'archetype': {'path': arch_path, 'fingerprint': base.archetype_fingerprint(arch_root)}},
             'templateParameters': values, 'batch': batch, 'technicalProfile': generation, 'usage': usage,
@@ -166,7 +167,11 @@ def build(repo, spec, cfg):
             'scope': scope,
             'limitations': ([('Ports-flow scope: the Sparx flow is orchestrated against generated ports; ' + ('adapters declared in batch.adapters are implemented from ASSUMPTIONS (SQL, columns, payloads, URLs deduced from Sparx names; see assumptions-register) and every port without adapter raises OperacionNoImplementadaException; scheduling is external. ' if batch.get('adapters') else 'concrete adapters (persistence, REST, mail) and scheduling are NOT implemented; adapters raise OperacionNoImplementadaException. ') if ports_flow else 'Structure-only scope: ') + 'the behavior listed in batch.omittedBehavior is NOT implemented or NOT specified by Sparx; run() never simulates concrete integrations as successful.'] if structure else []) + [('Closed payment-sync-v1 REST orchestration; delegated contract assumptions are explicit in the model and review. External REST compatibility remains unverified.' if payment_sync else 'Nested loops and unrecognized steps are unsupported; SOAP credential decryption only when the archetype feature credential-decrypt-soap is implemented.'),
                             'External properties/log4j and Lib/ artifacts must be supplied by the operator.',
-                            'Maven, runtime, remote connections and coverage are not verified by materialization.']}
+                            'Maven, runtime, remote connections and coverage are not verified by materialization.']
+                           + (['Payment profile: the archetype REST client, SOAP decrypt proxy and SFTP module are shipped as templates; REST/file/date steps '
+                               'exist only as the closed flow dialect (anything else stops, never invented), mail only as a REST call with attachments, '
+                               'and compilation needs the external Lib/ client jar.']
+                              if profile == PAYMENT_PROFILE else [])}
 
 
 def write_plan(repo, yaml, planning_input):
@@ -184,7 +189,7 @@ def write_plan(repo, yaml, planning_input):
         plan = build(repo, spec, cfg)
     except ValueError as error:
         raise base.PlanError(str(error)) from error
-    params = {'parameters': {'version': 2, 'profile': PROFILE}, 'values': plan['templateParameters']}
+    params = {'parameters': {'version': 2, 'profile': plan['plan']['profile']}, 'values': plan['templateParameters']}
     params_raw = base.dump_yaml(params, yaml)
     plan['inputs'].update({'serviceSpec': {'artifactSha256': base.sha256(raw_spec)},
                           'generationParameters': {'path': '.factory/generation-parameters.yml', 'sha256': base.sha256(params_raw)},
@@ -198,5 +203,5 @@ def write_plan(repo, yaml, planning_input):
         dst = ws / name
         require(not dst.is_symlink(), 'artifact symlink is forbidden')
         write_atomic(dst, payload)
-    print({'profile': PROFILE, 'files': len(plan['files']['generate']), 'sha256': base.sha256(raw_plan)})
+    print({'profile': plan['plan']['profile'], 'files': len(plan['files']['generate']), 'sha256': base.sha256(raw_plan)})
     return 0

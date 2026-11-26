@@ -14,6 +14,20 @@ import generation_context as gc  # noqa: E402
 import archetype_contract as ac  # noqa: E402
 
 TOOLS = ('maven', 'compilation', 'tests', 'jacoco', 'checkstyle')
+# lifecycle tool -> key recorded by materialize-full-service/scripts/validation_evidence.py (validation-evidence.yml#/tools)
+OFFICIAL_KEYS = {'maven': 'maven', 'compilation': 'compilation', 'tests': 'testsExecuted', 'jacoco': 'jacoco', 'checkstyle': 'checkstyleOfficial'}
+
+
+def official_tools(repo, service):
+    """Statuses of the official Maven evidence exactly as `validation_evidence.py status` reports them: bound to the current project tree
+    hash (a changed project is `stale`, never `passed`); no recorded build, no plan or no manifest means nothing was verified."""
+    sys.path.insert(0, str(HERE.parents[1] / 'materialize-full-service' / 'scripts'))
+    import validation_evidence as ve
+    try:
+        status = ve.status(Path(repo), service)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, ImportError) as error:
+        return {'projectTreeSha256': None, 'tools': {}, 'note': f'no evaluable official evidence ({type(error).__name__})'}
+    return {'projectTreeSha256': status['projectTreeSha256'], 'drift': status['drift'], 'tools': status['tools']}
 
 
 def _tri(value):
@@ -48,6 +62,15 @@ def _load(path):
     return gc.load_mapping(path) if path.is_file() else None
 
 
+def declared_limitations(spec):
+    """Number of declared warnings and known limitations of a service-spec. `warnings` is a list or a mapping of per-source lists
+    (reconcile_specs.py): the entries are counted, never the source keys."""
+    warnings = spec.get('warnings') or []
+    if isinstance(warnings, dict):
+        warnings = [w for values in warnings.values() for w in (values or [])]
+    return len(warnings) + len(spec.get('knownLimitations') or [])
+
+
 def service_lifecycle(repo, service, gate):
     repo = Path(repo)
     ws = repo / '.factory' / 'services' / service
@@ -72,7 +95,7 @@ def service_lifecycle(repo, service, gate):
                                            'yes' if status_text == 'complete' else 'unknown')
     else:
         result['functionallyComplete'] = 'no'
-    result['declaredLimitations'] = len((_load(ws / 'service-spec.yml') or {}).get('warnings') or [])
+    result['declaredLimitations'] = declared_limitations(_load(ws / 'service-spec.yml') or {})
     if report:
         status_text = str(report.get('status', ''))
         complete = status_text == 'complete' and result['declaredLimitations'] == 0
@@ -80,10 +103,11 @@ def service_lifecycle(repo, service, gate):
                                            else 'yes' if complete else 'unknown')
     else:
         result['functionallyComplete'] = 'no'
-    evidence = _load(ws / 'validation-evidence.yml') or {}
-    for tool in TOOLS:
-        recorded = evidence.get(tool)
+    official = official_tools(repo, service)
+    for tool, key in OFFICIAL_KEYS.items():
+        recorded = official['tools'].get(key)
         result[tool] = 'yes' if recorded == 'passed' else 'no' if recorded == 'failed' else 'not-verified'
+    result['validationEvidence'] = official
     if state.get('archetype', {}).get('path'):
         contract = ac.normalize(gc.load_mapping(repo / state['archetype']['path'] / 'archetype.yml'))
         if contract['quality']['checkstyle']['applicability'] == 'not-applicable' and result['checkstyle'] == 'not-verified':

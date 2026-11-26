@@ -48,17 +48,28 @@ class LifecycleTests(unittest.TestCase):
         life = lc.archetype_lifecycle(self.repo, 'archetypes/y/v1')
         self.assertEqual((life['approved'], life['backendImplemented']), ('unknown', 'no'))
 
-    def service(self, status='CLEARED', report=None, warnings=None, evidence=None):
+    def service(self, status='CLEARED', report=None, warnings=None, evidence=None, limitations=None):
         ws = self.repo / '.factory/services/s'
         dump(ws / 'service-generation-state.yml', {'targetService': 's', 'archetype': {'path': self.archetype()}})
-        dump(ws / 'service-spec.yml', {'service': {'name': 's'}, 'warnings': warnings or []})
-        dump(ws / 'implementation-plan.yml', {})
+        dump(ws / 'service-spec.yml', {'service': {'name': 's'}, 'warnings': warnings or [], **({'knownLimitations': limitations} if limitations else {})})
+        dump(ws / 'implementation-plan.yml', {'service': {'outputDirectory': 'output/s'}})
+        out = self.repo / 'output/s'
+        out.mkdir(parents=True, exist_ok=True)
+        (out / 'pom.xml').write_text('<project/>', encoding='utf-8')
         if report:
             dump(ws / 'materialization-report.yml', {'status': report})
-            dump(self.repo / 'output/s/.generation-manifest.yml', {})
+            import hashlib
+            dump(out / '.generation-manifest.yml', {'fileInventory': [{'path': 'pom.xml', 'sha256': hashlib.sha256(b'<project/>').hexdigest()}]})
         if evidence:
             dump(ws / 'validation-evidence.yml', evidence)
         return lc.service_lifecycle(self.repo, 's', FakeGate(status))
+
+    def recorded(self, **tools):
+        """validation-evidence.yml exactly as validation_evidence.py records it, bound to the current project tree hash."""
+        sys.path.insert(0, str(Path(lc.__file__).resolve().parents[2] / 'materialize-full-service' / 'scripts'))
+        import validation_evidence as ve
+        digest = ve.project_hash(self.repo / 'output/s')[0]
+        return {'schemaVersion': 2, 'projectTreeSha256': digest, 'tools': {k: {'status': v} for k, v in tools.items()}}
 
     def test_materialized_is_not_compiled_tested_or_running(self):
         result = self.service(report='complete')
@@ -69,10 +80,30 @@ class LifecycleTests(unittest.TestCase):
     def test_declared_limitations_or_incomplete_operations_are_partial(self):
         self.assertEqual(self.service(report='complete', warnings=['mail not generated'])['functionallyComplete'], 'partial')
         self.assertEqual(self.service(report='complete-with-incomplete-operations')['functionallyComplete'], 'partial')
+        self.assertEqual(self.service(report='complete', limitations=['F-1: list marks not checked'])['functionallyComplete'], 'partial')
+        empty = self.service(report='complete', warnings={'sparxContract': [], 'sparx': []})   # per-source mapping: keys are not warnings
+        self.assertEqual((empty['declaredLimitations'], empty['functionallyComplete']), (0, 'yes'))
 
     def test_only_recorded_evidence_marks_a_tool_and_a_blocked_gate_is_not_cleared(self):
-        result = self.service(status='BLOCKED_BY_INCONSISTENCIES', evidence={'compilation': 'passed', 'tests': 'failed'})
-        self.assertEqual((result['gateCleared'], result['compilation'], result['tests'], result['maven']), ('no', 'yes', 'no', 'not-verified'))
+        self.service(report='complete')
+        evidence = self.recorded(maven='failed', compilation='passed', testsExecuted='failed', checkstyleOfficial='passed', jacoco='failed')
+        result = self.service(status='BLOCKED_BY_INCONSISTENCIES', report='complete', evidence=evidence)
+        self.assertEqual((result['gateCleared'], result['compilation'], result['tests'], result['maven'], result['checkstyle'], result['jacoco']),
+                         ('no', 'yes', 'no', 'no', 'yes', 'no'))
+        self.assertEqual(result['validationEvidence']['tools']['testsExecuted'], 'failed')
+
+    def test_lifecycle_agrees_with_validation_evidence_status_and_stale_is_not_verified(self):
+        sys.path.insert(0, str(Path(lc.__file__).resolve().parents[2] / 'materialize-full-service' / 'scripts'))
+        import validation_evidence as ve
+        self.service(report='complete')
+        evidence = self.recorded(maven='passed', compilation='passed', testsExecuted='passed', checkstyleOfficial='passed', jacoco='passed')
+        result = self.service(report='complete', evidence=evidence)
+        self.assertEqual(result['validationEvidence']['tools'], ve.status(self.repo, 's')['tools'])
+        self.assertEqual({result[k] for k in ('maven', 'compilation', 'tests', 'jacoco', 'checkstyle')}, {'yes'})
+        (self.repo / 'output/s/pom.xml').write_text('<project>changed</project>', encoding='utf-8')
+        stale = lc.service_lifecycle(self.repo, 's', FakeGate('CLEARED'))
+        self.assertEqual(set(stale['validationEvidence']['tools'].values()), {'stale'})
+        self.assertEqual({stale[k] for k in ('maven', 'compilation', 'tests', 'jacoco', 'checkstyle')}, {'not-verified'})
 
 
 class QuestionPolicyTests(unittest.TestCase):

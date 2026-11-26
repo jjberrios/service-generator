@@ -554,7 +554,7 @@ class Auditor:
                      evidence={'sparx': [self.sparx_evidence(sparx_op, activity, extra={'section': 'OUTPUT'})], 'swagger': [{'method': label['method'], 'path': label['path'], 'pointer': field['pointer']}]})
 
     def compare_status_codes(self, index, label, spec_op, sparx_op):
-        sparx_codes = {str(e.get('label')).strip(): e for e in sparx_op.get('endEvents') or [] if re.fullmatch(r'\d{3}', str(e.get('label')).strip())}
+        sparx_codes = {m.group(1): e for e in sparx_op.get('endEvents') or [] if (m := re.fullmatch(r'(\d{3})(?:\s*\[[^\]]*\])?', str(e.get('label')).strip()))}
         if not sparx_codes:
             self.cant_verify(label, 'Códigos HTTP', 'Sparx no expone eventos de fin con código HTTP para la operación.')
             return

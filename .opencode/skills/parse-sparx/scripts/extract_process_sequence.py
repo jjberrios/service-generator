@@ -19,7 +19,9 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(1, str(SCRIPT_DIR.parents[1] / "service-workspace" / "scripts"))
 import index_sparx as ix  # noqa: E402
+import sandbox_paths as sp  # noqa: E402
 
 FLOW_ROW = re.compile(r"^(?P<name>.*?)\s+(?P<ntype>\S+)\s+[«<]+(?P<conn>[^»>]+)[»>]+\s*$")
 
@@ -41,7 +43,7 @@ def read_flow_page(page: str, repo: Path, root: Path) -> dict[str, Any]:
                 flows.append({"neighborName": match.group("name").strip(), "neighborType": match.group("ntype"),
                               "connector": match.group("conn"), "label": row[1] if len(row) > 1 else "",
                               "tableOrdinal": table_index, "evidenceId": ix.evidence_id(key, "flow", len(flows))})
-    return {"page": absolute.relative_to(repo).as_posix(), "relativePage": rel, "sha256": hashlib.sha256(absolute.read_bytes()).hexdigest(), "flows": flows}
+    return {"page": sp.relative(absolute, repo), "relativePage": rel, "sha256": hashlib.sha256(absolute.read_bytes()).hexdigest(), "flows": flows}
 
 
 def orient(op: dict[str, Any], pages: dict[str, dict[str, Any]]) -> dict[str, Any]:

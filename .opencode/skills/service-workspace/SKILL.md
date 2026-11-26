@@ -102,9 +102,30 @@ against current sources, and explicit resume authorization bound to the evaluati
 hash. Record reviews only through the current manual flow or its explicitly
 delegated finding/resume exception, never retired gate commands.
 `check_cleared` recomputes everything from files and live sources each time; `enter_phase`, `run`, and the guard inside the consolidation,
-parameter, planner and materializer scripts refuse otherwise. Never choose between Sparx and Swagger automatically.
+parameter, planner and materializer scripts refuse otherwise. The CLI (`gate-evaluate`, `gate-check`, `resume`, `flow`) reuses a previous
+gate evaluation ONLY when every file it consumed (artifacts, live sources, reviews, decisions, checkpoint inputs) is byte-identical; any
+change re-runs the full evaluation. Never choose between Sparx and Swagger automatically.
 
 Flow: analyze -> authority -> `gate-evaluate` -> (semantic review -> re-evaluate) -> blocked? ask the user, record answers, authorize -> `resume` -> consolidation -> planning -> generation.
+
+## Fast single flow and content-hash stage reuse
+
+One flow for every service (HTTP with Swagger, sparx-only HTTP, non-HTTP batch); no modes, no per-service rules (`stage_cache.py`,
+`stage_trace.py`, `stage_flow.py`):
+
+1. `workspace_cli.py flow <service>` starts EVERY invocation: fail-fast preflight (recorded inputs exist, archetype selected, backend
+   profile supported, gate state), then the recorded deterministic stages are replayed in their original order. A stage whose
+   pipeline code, consumed inputs (files read, directories listed, paths probed) and produced outputs are byte-identical is `reused`
+   without executing; a changed one is re-executed and only its dependents follow. A preflight blocker or a technical failure with
+   unchanged inputs is reported once (`UNCHANGED technical failure`) and never retried. When changed source-derived evidence reaches
+   a specialist-authored artifact (`needs-specialist`), only that specialist refreshes it. Exit 0 current/updated, 3 blocked/needs-specialist, 4 failure.
+2. `run`, `gate-evaluate`, `gate-check`, `resume`, `materialize` and `validate` record each execution (inputs/outputs SHA-256 in
+   `stage-cache/`, summary with start/end/duration and executed|reused in the checkpoint `stages`/`lastRun`). `timings <service>` prints
+   the per-stage summary. The checkpoint is fingerprinted without its progress fields; `application*.properties` is never hashed.
+3. Materialization writes only changed files (identical bytes are never rewritten, manifest included) and nothing at all when the
+   plan/spec/parameters/archetype/output are unchanged; it then runs ONE static validation (generic validator + preventive lint,
+   per-file lint memo), skipped when the output already has a current passing result.
+4. No Maven, tests, Checkstyle, JaCoCo or coverage loops inside generation. A required official Checkstyle stays `unverified`.
 
 ## Migration (copy only)
 
@@ -126,6 +147,7 @@ placeholders. It grants no direct agent output edits or existing-file inspection
 ## Materialization
 
 `workspace_cli.py materialize <service>` runs the deterministic FULL materializer (skill `materialize-full-service`) after re-checking the gate; it is registered as a post-gate skill.
+It is idempotent (unchanged inputs and output: reused, nothing written) and finishes with the single cached static validation.
 
 ## Tests
 

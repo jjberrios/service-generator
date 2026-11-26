@@ -58,7 +58,12 @@ def build(repo, service, purpose):
     contract = ac.normalize(load_mapping(safe_path(arch, 'archetype.yml')))
     artifacts = {name: load_mapping(safe_path(ws.dir, name)) for name in ARTIFACTS}
     authority = artifacts['sparx-target-authority.yml']
-    if authority.get('target', {}).get('name') not in (None, service):
+    import service_identity
+    try:
+        expected = service_identity.sparx_name(ws.state(), service)
+    except service_identity.AliasError as error:
+        raise DecisionError('decision-authority-service-mismatch') from error
+    if authority.get('target', {}).get('name') not in (None, expected):
         raise DecisionError('decision-authority-service-mismatch')
     root = authority.get('target', {}).get('sourceRoot')
     if root is not None:

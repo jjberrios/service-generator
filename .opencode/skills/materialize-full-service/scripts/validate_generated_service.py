@@ -26,6 +26,84 @@ import validation_evidence as ve  # noqa: E402
 import renderers as rd  # noqa: E402
 
 MANIFEST = '.generation-manifest.yml'
+REST_IR_PATTERN = 'rest-orchestration-ir'
+
+
+def rest_orchestration_logging(plan: dict, out: Path, sources: dict) -> list[str]:
+    """D-013 obligations of the rest-orchestration-ir backend, where request headers travel in the flow context instead of the service signature.
+
+    Verified on the generated sources (not weakened): the RequestHeaders record carries the planned roles and is built in every controller
+    entry point, the transaction prefix (`[txId] ` / `[SIN-TRANSACTION] `) is derived from it and passed with it in the FlowContext, the service
+    logs every received body through ActivityLogger.logContenido with that prefix, the activity runner wraps steps in inicioActividad/finActividad,
+    and every IR step activity is a ConstanApi constant used by its flow through the activity runner.
+    """
+    import rest_orchestration_ir_java as gj
+    base = f'src/main/java/{plan["service"]["packagePath"]}/'
+    problems = []
+
+    def text_of(rel):
+        if rel in sources:
+            return sources[rel]
+        path = out / rel
+        return path.read_text(encoding='utf-8') if path.is_file() else None
+
+    by_kind = {}
+    for entry in plan['files']['generate']:
+        by_kind.setdefault(entry['componentType'], []).append(entry['path'])
+    ir = plan.get('restOrchestration') or {}
+    operations = [op['operationId'] for op in ir.get('operations') or []]
+    roles = [r for r in ('transactionId', 'userId', 'applicationName') if r in (ir.get('requestHeaders') or {})]
+    records = [text_of(p) for p in by_kind.get('request-headers-model', [])]
+    if not records or not all(t and 'record RequestHeaders(' in t and all(f'String {r}' in t for r in roles) for t in records):
+        problems.append('RequestHeaders record with the planned roles is missing')
+    logger = text_of(base + 'utils/ActivityLogger.java')
+    if not logger or not all(m in logger for m in ('inicioActividad', 'finActividad', 'logContenido')):
+        problems.append('archetype ActivityLogger (inicioActividad/finActividad/logContenido) is missing')
+    context = text_of(base + 'orchestration/FlowContext.java')
+    if not context or 'RequestHeaders requestHeaders()' not in context or 'String menTran()' not in context:
+        problems.append('FlowContext does not carry RequestHeaders and the transaction prefix')
+    for rel in by_kind.get('controller-implementation', []):
+        t = text_of(rel) or ''
+        entries = len(re.findall(r'new RequestHeaders\(', t))
+        if entries < len(operations):
+            problems.append(f'{rel}: RequestHeaders is not built in every operation entry ({entries}/{len(operations)})')
+        if '"[SIN-TRANSACTION] "' not in t or ('transactionId' in roles and not re.search(r'"\["\s*\+\s*\w+\s*\+\s*"\] "', t)):
+            problems.append(f'{rel}: transaction prefix [txId] / [SIN-TRANSACTION] is not derived from RequestHeaders')
+        if len(re.findall(r'new FlowContext\([^;]*\brequestHeaders\b[^;]*\bmenTran\b', t)) < len(operations):
+            problems.append(f'{rel}: RequestHeaders and the transaction prefix are not passed to every flow context')
+    for rel in by_kind.get('application-service-implementation', []):
+        t = text_of(rel) or ''
+        logged = len(re.findall(r'ActivityLogger\.logContenido\(log,\s*ctx\.menTran\(\)', t))
+        if logged < len(operations):
+            problems.append(f'{rel}: request body is not logged with logContenido and the transaction prefix for every operation ({logged}/{len(operations)})')
+    activities = text_of(base + 'orchestration/Activities.java')
+    if not activities or 'ActivityLogger.inicioActividad(' not in activities or 'ActivityLogger.finActividad(' not in activities:
+        problems.append('activity runner does not mark inicioActividad/finActividad')
+    constants = text_of(base + 'utils/ConstanApi.java') or ''
+    names = gj.Names(plan)
+
+    def walk(steps):
+        for step in steps or []:
+            yield step
+            yield from walk(step.get('then'))
+            yield from walk(step.get('else'))
+    for op in ir.get('operations') or []:
+        flow = text_of(f'{base}orchestration/{names.flows[op["operationId"]]}.java') or ''
+        for step in walk(op.get('steps')):
+            if step.get('kind') == 'decision':
+                continue
+            name = f'ACT_{gj.constant(op["operationId"])}_{gj.constant(step["id"])}'
+            if f'String {name} = {gj.rj.ascii_escape(gj.jstr(step["activity"]))};' not in constants:
+                problems.append(f'ConstanApi lacks activity {name} = {step["activity"]!r}')
+            if not re.search(rf'Activities\.(?:run|call)\(log,\s*menTran,\s*ConstanApi\.{name}\b', flow):
+                problems.append(f'{op["operationId"]}: step {step["id"]} does not run inside its activity markers ({name})')
+    return problems
+
+
+def lint_cache(repo: Path, service: str) -> Path | None:
+    """Per-file preventive-lint memo (content-hash keyed): only new or changed Java is linted again. None without a workspace."""
+    workspace = Path(repo) / '.factory' / 'services' / service
+    return workspace / 'stage-cache' / 'style-lint.json' if workspace.is_dir() else None
 
 
 def sha(data: bytes) -> str:
@@ -110,7 +188,7 @@ def validate_typed_backend(repo: Path, service: str, backend) -> dict:
         check('payloadReproducible', not preview['written'], preview['written'][:10])
     except Exception as error:  # noqa: BLE001  (any failure of the dry run is a validation failure, never a crash)
         check('payloadReproducible', False, f'{type(error).__name__}: {error}')
-    lint = style_lint.lint_project(out) if out.is_dir() else None
+    lint = style_lint.lint_project(out, cache_file=lint_cache(repo, service)) if out.is_dir() else None
     return {'status': 'passed' if not violations else 'failed', 'service': service, 'complete': bool(manifest and manifest.get('complete')), 'gate': gate_state, 'backend': 'typed-model',
             'checks': checks, 'violations': violations,
             'preventiveStyleLint': {k: lint[k] for k in ('preventiveResult', 'byRule', 'filesChecked')} if lint else None,
@@ -137,7 +215,8 @@ def validate(repo: Path, service: str) -> dict:
     check('planPresent', plan is not None, 'implementation-plan.yml missing')
     if plan is None:
         return {'status': 'failed', 'checks': checks, 'violations': violations, 'checkstyleOfficial': 'unverified'}
-    batch_profile = (plan.get('plan') or {}).get('profile') == 'batch-shell-jar-spring-xml-log4j-sftp-junit4'
+    batch_profile = (plan.get('plan') or {}).get('profile') in ('batch-shell-jar-spring-xml-log4j-sftp-junit4', 'batch-shell-jar-spring-xml-log4j-rest-soap-sftp-junit4')
+    rest_ir = (plan.get('plan') or {}).get('pattern') == REST_IR_PATTERN
     from generation_context import resolve_context
     from archetype_contract import normalize
     try:
@@ -200,14 +279,19 @@ def validate(repo: Path, service: str) -> dict:
         elif kind == 'request-headers-model':
             check(f'requestHeaders:{path}', 'record ' in text and all(f'String {c}' in text for c in entry.get('components') or []), 'RequestHeaders components differ from the plan')
         elif kind == 'application-service-implementation':
-            check(f'serviceLogging:{path}', 'ActivityLogger.' in text and 'RequestHeaders' in text, 'service does not use ActivityLogger/RequestHeaders')
+            if rest_ir:
+                problems = rest_orchestration_logging(plan, out, sources)
+                check(f'serviceLogging:{path}', not problems, problems[:10])
+            else:
+                check(f'serviceLogging:{path}', 'ActivityLogger.' in text and 'RequestHeaders' in text, 'service does not use ActivityLogger/RequestHeaders')
         elif kind == 'controller-implementation':
             ops = [o['operationId'] for o in (plan.get('api') or {}).get('operations') or []]
             check(f'controllerOperations:{path}', all(f' {o}(' in text for o in ops), [o for o in ops if f' {o}(' not in text])
     if manifest is not None and manifest.get('complete'):
         check('assumptionsRegisterPresent', (ws / 'assumptions-register.yml').is_file(), 'a complete generation records where every rule comes from')
     validation_scope = {}
-    generated_tests = [path for path, entry in planned.items() if entry['componentType'] in ('unit-mapping-persistence-test', 'controller-contract-test', 'activity-logging-test') and (out / path).is_file()]
+    generated_tests = [path for path, entry in planned.items() if entry['componentType'] in ('unit-mapping-persistence-test', 'controller-contract-test', 'activity-logging-test')
+                       + (('rest-orchestration-test',) if rest_ir else ()) and (out / path).is_file()]
     if generated_tests:
         trace, scope = ws / 'tests-traceability.yml', ws / 'coverage-scope.yml'
         check('testRegistersPresent', trace.is_file() and scope.is_file(), 'generated tests need tests-traceability.yml and coverage-scope.yml')
@@ -265,13 +349,24 @@ def validate(repo: Path, service: str) -> dict:
         except (fm.MaterializationError, gate.GateError, ValueError, OSError) as error:
             check('batchPlanAndPayloadCurrent', False, str(error))
         validation_scope = {'maven': 'not-executed', 'compilation': 'not-verified', 'tests': 'not-executed', 'jacoco': 'not-verified'}
-    lint = style_lint.lint_project(out) if out.is_dir() and checkstyle_applicability in ('required', 'present') else None
+    delivery_present = None
+    try:
+        import assemble_project as _ap
+        arch_dir = repo / context.archetype
+        required_delivery = _ap.required_delivery_files(arch_dir, arch_dir / 'template') if not batch_profile else []
+        if required_delivery:
+            absent = [r for r in required_delivery if not (out / r).is_file()]
+            check('requiredDeliveryFilesPresent', not absent, absent)
+            delivery_present = {r: (out / r).is_file() for r in required_delivery}
+    except (NameError, OSError, ValueError, KeyError, ImportError):
+        pass
+    lint = style_lint.lint_project(out, cache_file=lint_cache(repo, service)) if out.is_dir() and checkstyle_applicability in ('required', 'present') else None
     status = 'passed' if not violations else 'failed'
     return {'status': status, 'service': service, 'complete': not partial, 'gate': gate_state, 'checks': checks, 'violations': violations,
             'preventiveStyleLint': {k: lint[k] for k in ('preventiveResult', 'byRule', 'filesChecked')} if lint else None,
             'checkstyleOfficial': 'not-applicable' if checkstyle_applicability == 'not-applicable' else 'unverified',
             'checkstyleNote': 'not-present-in-reference' if checkstyle_applicability == 'not-applicable' else 'Selected baseline quality tool unverified; execution requires explicit authorization.',
-            'validationScope': validation_scope or None, 'applicationPropertiesRead': False}
+            'validationScope': validation_scope or None, 'applicationPropertiesRead': False, 'requiredDeliveryFiles': delivery_present}
 
 
 def main(argv=None) -> int:

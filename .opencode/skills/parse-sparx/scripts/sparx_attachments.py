@@ -40,7 +40,19 @@ class References(HTMLParser):
             self.text.append(data.strip())
 
 
+_TEXT_MEMO = {}
+
+
 def extract_text(path):
+    # Memoized per process by file identity; an unchanged document is never re-parsed within one run.
+    stat = path.stat()
+    key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+    if key not in _TEXT_MEMO:
+        _TEXT_MEMO[key] = _extract_text(path)
+    return _TEXT_MEMO[key]
+
+
+def _extract_text(path):
     if path.stat().st_size > LIMIT:
         raise ValueError('document-size-limit')
     data = path.read_bytes()

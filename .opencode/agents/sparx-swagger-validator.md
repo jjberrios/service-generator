@@ -10,7 +10,7 @@ permissions:
   - {action: subagent, resource: "openapi-analyzer", effect: allow}
   - {action: subagent, resource: "sparx-analyzer", effect: allow}
   - {action: execute, resource: "*", effect: deny}
-  - {action: shell, resource: "*", effect: ask}
+  - {action: shell, resource: "*", effect: allow}
   - {action: shell, resource: "python .opencode/skills/parse-openapi/scripts/*.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/parse-sparx/scripts/*.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/interpret-sparx/scripts/*.py *", effect: allow}

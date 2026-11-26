@@ -360,7 +360,7 @@ def _materialize_unlocked(repo: Path, service: str, supported_only: bool = False
         profile = None
     if profile:
         import batch_shell_materializer as batch
-        if profile == batch.PROFILE:
+        if profile in batch.PROFILES:
             if supported_only or not assemble:
                 raise MaterializationError('unsupported', 'batch requires full atomic project assembly; partial generation is not supported')
             return batch._materialize_checked(repo, service, dry_run)
@@ -380,6 +380,15 @@ def _materialize_unlocked(repo: Path, service: str, supported_only: bool = False
         try:
             return rom._materialize_checked(repo, service, dry_run)
         except rom.Failure as error:
+            raise MaterializationError(error.kind, str(error).split(': ', 1)[-1], error.details) from error
+    if isinstance(plan_section, dict) and plan_section.get('pattern') == 'rest-orchestration-ir':
+        # Generic plan-driven backend: selected by the plan shape (closed IR), never by the service name.
+        import rest_orchestration_ir_materializer as rim
+        if supported_only or not assemble:
+            raise MaterializationError('unsupported', 'the rest-orchestration-ir pattern requires full atomic project assembly; partial generation is not supported')
+        try:
+            return rim._materialize_checked(repo, service, dry_run)
+        except rim.Failure as error:
             raise MaterializationError(error.kind, str(error).split(': ', 1)[-1], error.details) from error
     plan, plan_bytes = load_plan(ws, repo)
     out_dir = repo / plan['service']['outputDirectory']

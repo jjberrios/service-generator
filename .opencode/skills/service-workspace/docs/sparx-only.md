@@ -15,6 +15,29 @@ literal `METHOD-/path` or `METHOD /path` method elements. It does not infer an H
 route from a business operation name. Non-HTTP batch retains `--non-http` and its
 separate backend. Unsupported source shapes stop with a capability/source gap.
 
+## Target name vs Sparx «Servicio» name (explicit alias)
+
+The target service (workspace, checkpoint `targetService`, Maven artifact and
+`output/<service>`) normally equals the exact Sparx «Servicio» element name. When the
+user explicitly instructs a different target name (for example target
+`dom-emission-cpe` for the Sparx «Servicio» `emission-cpe`), resolve the authority
+with `--target <exact Sparx name>` and record the alias with:
+
+```text
+python -B .opencode/skills/service-workspace/scripts/workspace_cli.py set-sparx-alias <service> \
+  --sparx-name <exact Sparx name> --statement "<verbatim user words>" --recorded-by <who>
+```
+
+It writes only `inputs.sparxServiceName` and `inputs.sparxServiceNameProvenance`
+(`kind: explicit-user-instruction`, verbatim `statement` naming the target or the
+element, `recordedBy`, and `sparxElement: {name, guid, page}` copied from the
+resolved authority). The gates (`sparx_only.py`, `batch_gate.py`), decision context
+and consolidation then require the authority target and authoritative service
+element to match that exact element; the alias and its provenance are bound into the
+gate evaluation hash. There is no fuzzy, case or prefix matching: without the alias
+the names must be equal, and a hand-written alias without valid provenance blocks.
+Recording an alias clears no gate and records no review or resume authorization.
+
 For semantic unit selection pass `--service-spec .factory/sparx-http-contract.yml`
 to `select_target_units.py` and `--sparx-only` to `select_target_semantics.py`.
 The contract supplies retrieval hints, not fabricated behavioral evidence.
@@ -106,3 +129,22 @@ Consolidation selects the contract mode from the checkpoint. It emits
 `sources.sparxContract`, contract field provenance and target-local behavior;
 planning and deterministic materialization consume the resulting `service-spec`
 as usual. No backend, archetype or full-readiness check is bypassed.
+
+A target-local Sparx-only analysis has no whole-export semantic units. Run
+`workspace_cli.py run <service> .opencode/skills/reconcile-service-spec/scripts/reconcile_specs.py`;
+with an empty `sparx-spec.yml#/traceability/sourceUnits` it cites only the bound
+`sparx-authoritative-endpoint-detail.yml` (`authority.detailSha256`) and grounds
+`<binding>#<literal>` evidence in the `rest-orchestration-ir.yml` source bindings of the
+attachment closure (see the REST-orchestration IR doc). Ad hoc service-spec builders are
+not needed. Scripts run by the sandbox runner check containment with
+`service-workspace/scripts/sandbox_paths.py`: the runner's own directory links
+(symlinks or Windows junctions) are followed only into their repository targets; any
+other link, nested escape or `..` escape is still rejected.
+
+REST orchestrators (remote calls, configuration cache, template validation,
+document construction, error catalogue) without their own persistence can use the
+generic plan-driven backend: the Sparx specialist writes the closed, evidenced IR
+`rest-orchestration-ir.yml`, `consolidate_rest_orchestration_ir.py` merges it into
+`service-spec.yml`, `rest_orchestration_ir_plan.py` plans it and the FULL materializer
+dispatches by plan shape. See
+`.opencode/skills/materialize-full-service/docs/rest-orchestration-ir.md`.

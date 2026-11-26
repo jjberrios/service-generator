@@ -44,9 +44,9 @@ def _evidence_lists(batch: dict):
                     yield from nested(child, f'{label}/{index}')
         yield from nested(batch, 'payment-sync')
         return
-    for section in ('properties', 'connections', 'steps'):
+    for section in ('properties', 'connections', 'steps', 'finalSteps', 'variables', 'failureAssignments'):
         for item in batch.get(section, []):
-            yield from _walk(item, f'{section}[{item.get("id", item.get("key"))}]')
+            yield from _walk(item, f'{section}[{item.get("id", item.get("key", item.get("name", item.get("target"))))}]')
     for item in batch.get('omittedBehavior', []):
         yield f'omittedBehavior[{item.get("id")}]', item.get('evidence', [])
     for section in ('dtos', 'ports'):
@@ -71,8 +71,9 @@ def _flow(steps, label):
 
 def _walk(item: dict, label: str):
     yield label, item.get('evidence', [])
-    for child in item.get('steps', []) or []:
-        yield from _walk(child, f'{label}/{child.get("id")}')
+    for key in ('steps', 'then', 'else'):
+        for child in item.get(key, []) or []:
+            yield from _walk(child, f'{label}/{child.get("id")}')
 
 
 def verify(batch: dict, repo: Path) -> None:

@@ -23,8 +23,46 @@ def upper(name):
     return name[:1].upper() + name[1:]
 
 
+TRANSFORMS = ('group-by', 'match', 'diff-filter')
+_DYN = set()
+
+
 def jtype(text):
     return f'java.util.List<{text[5:-1]}>' if text.startswith('List<') else text
+
+
+def _dynamic_vars(steps):
+    """Variables derived by in-memory transforms: their content depends on runtime data, not on one stub."""
+    names = set()
+    for step in steps:
+        if step['kind'] in TRANSFORMS:
+            names.add(step['into'])
+        for key in ('steps', 'then', 'else'):
+            names |= _dynamic_vars(step.get(key) or [])
+    changed = True
+    while changed:
+        changed = False
+        for step in _loops(steps):
+            if step['list'] in names and step['item'] not in names:
+                names.add(step['item'])
+                changed = True
+    return names
+
+
+def _loops(steps):
+    for step in steps:
+        if step['kind'] == 'for-each':
+            yield step
+        for key in ('steps', 'then', 'else'):
+            yield from _loops(step.get(key) or [])
+
+
+def _is_dyn(step):
+    if step['kind'] == 'for-each':
+        return step['list'] in _DYN
+    if step['kind'] in ('if', 'guard'):
+        return any(c['left'].partition('.')[0] in _DYN for c in _group(step)[0])
+    return False
 
 
 def used_types(batch):
@@ -40,10 +78,10 @@ def dto_source(plan, dto):
     package = plan['templateParameters']['BASE_PACKAGE']
     lines = [f'package {package}.dto;', '', f'public class {dto["name"]} {{']
     for f in dto['fields']:
-        lines.append(f'  private {f["type"]} {f["name"]};')
+        lines.append(f'  private {jtype(f["type"])} {f["name"]};')
     for f in dto['fields']:
-        lines += ['', f'  public {f["type"]} get{upper(f["name"])}() {{', f'    return {f["name"]};', '  }', '',
-                  f'  public void set{upper(f["name"])}({f["type"]} {f["name"]}) {{', f'    this.{f["name"]} = {f["name"]};', '  }']
+        lines += ['', f'  public {jtype(f["type"])} get{upper(f["name"])}() {{', f'    return {f["name"]};', '  }', '',
+                  f'  public void set{upper(f["name"])}({jtype(f["type"])} {f["name"]}) {{', f'    this.{f["name"]} = {f["name"]};', '  }']
     return '\n'.join(lines + ['}', ''])
 
 
@@ -142,6 +180,63 @@ def _calls(batch):
     return {(p['id'], m['name']): m for p in batch['ports'] for m in p['methods']}
 
 
+def _transform_java(step, env, level, emit, used_dtos):
+    """In-memory group/match/filter steps rendered from the closed IR (no free expressions)."""
+    sid, into, kind = step['id'], step['into'], step['kind']
+    if kind == 'group-by':
+        item, group = env[step['source']][5:-1], step['group']
+        key, items = upper(step['key']), upper(step['itemsField'])
+        used_dtos.update({item, group})
+        env[into] = f'List<{group}>'
+        lines = [f'java.util.List<{group}> {into} = new java.util.ArrayList<{group}>();',
+                 f'if ({step["source"]} != null) {{', f'  for ({item} i_{sid} : {step["source"]}) {{',
+                 f'    {group} g_{sid} = null;', f'    for ({group} c_{sid} : {into}) {{',
+                 f'      if (java.util.Objects.equals(c_{sid}.get{key}(), i_{sid}.get{key}())) {{', f'        g_{sid} = c_{sid};',
+                 '        break;', '      }', '    }', f'    if (g_{sid} == null) {{', f'      g_{sid} = new {group}();',
+                 f'      g_{sid}.set{key}(i_{sid}.get{key}());', f'      g_{sid}.set{items}(new java.util.ArrayList<{item}>());',
+                 f'      {into}.add(g_{sid});', '    }', f'    g_{sid}.get{items}().add(i_{sid});', '  }', '}']
+    elif kind == 'match':
+        group = env[step['group']]
+        item, other = _field_list_type(step, env, group), env[step['other']][5:-1]
+        target, key = step['intoDto'], upper(step['key'])
+        used_dtos.update({group, item, other, target})
+        env[into] = f'List<{target}>'
+        src = {'group': step['group'], 'item': f'i_{sid}', 'other': f'o_{sid}'}
+        lines = [f'java.util.List<{target}> {into} = new java.util.ArrayList<{target}>();',
+                 f'if ({step["group"]}.get{upper(step["itemsField"])}() != null && {step["other"]} != null) {{',
+                 f'  for ({item} i_{sid} : {step["group"]}.get{upper(step["itemsField"])}()) {{',
+                 f'    for ({other} o_{sid} : {step["other"]}) {{',
+                 f'      if (java.util.Objects.equals(i_{sid}.get{key}(), o_{sid}.get{key}())) {{',
+                 f'        {target} r_{sid} = new {target}();']
+        lines += [f'        r_{sid}.set{upper(m["to"])}({_mapped(m["from"], src)});' for m in step['map']]
+        lines += [f'        {into}.add(r_{sid});', '        break;', '      }', '    }', '  }', '}']
+    else:
+        item, target = env[step['source']][5:-1], step['intoDto']
+        used_dtos.update({item, target})
+        env[into] = f'List<{target}>'
+        src = {'item': f'i_{sid}'}
+        lines = [f'java.util.List<{target}> {into} = new java.util.ArrayList<{target}>();',
+                 f'if ({step["source"]} != null) {{', f'  for ({item} i_{sid} : {step["source"]}) {{',
+                 f'    if (!java.util.Objects.equals(i_{sid}.get{upper(step["left"])}(), i_{sid}.get{upper(step["right"])}())) {{',
+                 f'      {target} r_{sid} = new {target}();']
+        lines += [f'      r_{sid}.set{upper(m["to"])}({_mapped(m["from"], src)});' for m in step['map']]
+        lines += [f'      {into}.add(r_{sid});', '    }', '  }', '}']
+    for line in lines:
+        emit(level, line)
+
+
+def _mapped(ref, sources):
+    alias, _, field = ref.partition('.')
+    return f'{sources[alias]}.get{upper(field)}()'
+
+
+def _field_list_type(step, env, group):
+    return _GROUP_ITEMS[(group, step['itemsField'])]
+
+
+_GROUP_ITEMS = {}
+
+
 def service_source(plan, batch):
     values = plan['templateParameters']
     package, interface = values['BASE_PACKAGE'], values['SERVICE_INTERFACE']
@@ -150,6 +245,9 @@ def service_source(plan, batch):
     ok_code, ok_msg = (f'externalProperties.{outcome["success"]}{p}' for p in ('Codigo', 'Mensaje'))
     ko_code, ko_msg = (f'externalProperties.{outcome["generalFailure"]}{p}' for p in ('Codigo', 'Mensaje'))
     methods = _calls(batch)
+    _GROUP_ITEMS.clear()
+    _GROUP_ITEMS.update({(d['name'], f['name']): f['type'][5:-1] for d in batch['dtos'] for f in d['fields']
+                         if f['type'].startswith('List<')})
     body, used_ports, used_dtos = [], set(), set()
 
     def emit(level, line):
@@ -183,6 +281,8 @@ def service_source(plan, batch):
                     emit(level, '}')
                 else:
                     emit(level, (f'{jtype(method["returns"])} {result} = ' if result else '') + call + ';')
+            elif kind in TRANSFORMS:
+                _transform_java(step, env, level, emit, used_dtos)
             elif kind == 'for-each':
                 item_type = env[step['list']][5:-1]
                 used_dtos.add(item_type)
@@ -233,6 +333,8 @@ def service_source(plan, batch):
 
 def _opts(step):
     kind = step['kind']
+    if kind in TRANSFORMS or _is_dyn(step):
+        return [({}, False)]
     if kind == 'for-each':
         return [(a, False) for a, _ in _scen(step['steps'])]
     if kind == 'if':
@@ -267,6 +369,8 @@ def _paths(steps):
 def _walk_reached(steps, polarity, acc, trail):
     for step in steps:
         kind = step['kind']
+        if kind in TRANSFORMS or _is_dyn(step):
+            continue
         if kind == 'call':
             acc['calls'].append((step, trail))
         elif kind == 'for-each':
@@ -339,6 +443,8 @@ def _constraints(batch, polarity):
 
 
 def _default(type_, dtos):
+    if type_ == 'Double':
+        return 'Double.valueOf(0)'
     if type_ == 'String':
         return '"test"'
     if type_ == 'Integer':
@@ -397,6 +503,8 @@ def test_source(plan, batch):
                 items(s.get('else') or [])
     items(batch['flow'])
 
+    _DYN.clear()
+    _DYN.update(_dynamic_vars(batch['flow']))
     paths = _paths(batch['flow'])
     require(len(paths) <= MAX_PATHS, 'too many flow paths to derive tests')
     ports = sorted({s['port'] for s in calls})

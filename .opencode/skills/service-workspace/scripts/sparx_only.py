@@ -6,6 +6,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'parse-sparx/scripts'))
 from sparx_attachments import inventory, extract_text, authorized_pages
 import source_currency
+import service_identity
 
 CONTRACT = 'sparx-http-contract.yml'
 
@@ -42,8 +43,11 @@ def normalized(ws, repo, service, gate):
     require(not (ws / 'openapi-spec.yml').exists() and not (state.get('inputs') or {}).get('openapi'),
             'Sparx-only mode must not ignore an existing/selected Swagger')
     authority = gate.load(ws / 'sparx-target-authority.yml') or {}
-    require(authority.get('contractMode') == 'sparx-only' and authority.get('target', {}).get('name') == service,
-            'target-local --sparx-only authority required')
+    require(authority.get('contractMode') == 'sparx-only', 'target-local --sparx-only authority required')
+    try:
+        service_identity.check_authority(state, service, authority)
+    except service_identity.AliasError as error:
+        raise ValueError(f'target-local --sparx-only authority required: {error}') from error
     require(authority.get('selection', {}).get('status') == 'resolved', 'unresolved source authority')
     root = repo / authority['target']['sourceRoot']
     require(root.resolve().is_relative_to((repo / 'input/sparx').resolve()), 'unsafe Sparx root')
@@ -115,7 +119,9 @@ def evaluate(ws, repo, service, gate):
         sparx = gate.load(ws / 'sparx-spec.yml') or {}
         require(not any((sparx.get('unresolved') or {}).values()), 'unresolved Sparx behavior')
         review = gate.load(ws / 'consistency/sparx-only-review.yml') or {}
-        result['evaluationHash'] = gate.digest({'service': service, 'hashes': hashes, 'review': review})
+        state = gate.load(ws / 'service-generation-state.yml') or {}
+        result['evaluationHash'] = gate.digest({'service': service, 'hashes': hashes, 'review': review,
+                                                **service_identity.digest_fields(state, service)})
         if review.get('reviewed') is not True or not review.get('reviewedBy') or review.get('reviewedAgainst') != hashes:
             result.update(status=gate.SEMANTIC_REVIEW_PENDING, problems=['Sparx contract, behavior and attachments semantic review absent/stale'])
         elif review.get('findings') != []:

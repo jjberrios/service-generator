@@ -32,7 +32,9 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(1, str(SCRIPT_DIR.parents[1] / "service-workspace" / "scripts"))
 import index_sparx as ix  # noqa: E402  (shared page parser / evidence-id scheme)
+import sandbox_paths as sp  # noqa: E402  (containment through the sandbox runner links)
 
 HTML_SUFFIXES = {".htm", ".html"}
 EMBED_TAGS = {"iframe", "object", "embed"}
@@ -580,7 +582,7 @@ def process_page(
             "classification": "embeddedContent",
             "tag": reference["tag"],
             "src": reference["src"],
-            "resolvedFile": (source_root / PurePosixPath(target)).resolve().relative_to(repository_root.resolve()).as_posix(),
+            "resolvedFile": sp.relative(source_root / PurePosixPath(target), repository_root),
             "sha256": sha256_bytes(data),
             "byteSize": len(data),
             "depth": 1,
@@ -706,7 +708,9 @@ def main() -> int:
     import yaml
 
     repository_root = Path.cwd().resolve()
-    source_root = (repository_root / args.source_root).resolve()
+    source_root = sp.resolve(repository_root / args.source_root, repository_root)
+    if source_root is None:
+        raise SystemExit("source root escapes the repository")
     scopes = load_scopes(args.scope_plan, repository_root)
     pages = [process_page(page, repository_root, source_root, scopes, args.max_embed_depth) for page in args.page]
     document = {

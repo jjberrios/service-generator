@@ -6,6 +6,8 @@ REGISTRY_VERSION = 1
 LEGACY_JPA = 'spring-data-jpa-activity-logger'
 JDBC_WAR = 'war-jdbc-callablestatement-junit4'
 BATCH_SHELL = 'batch-shell-jar-spring-xml-log4j-sftp-junit4'
+BATCH_SHELL_PAYMENT = 'batch-shell-jar-spring-xml-log4j-rest-soap-sftp-junit4'
+BATCH_PROFILES = (BATCH_SHELL, BATCH_SHELL_PAYMENT)
 BFF = 'jar-springboot3-webmvc-webclient-bff'
 CAPABILITIES = {
     LEGACY_JPA: {'version': 1, 'planner': 'full_implementation_plan',
@@ -24,6 +26,12 @@ CAPABILITIES = {
                   'materializer': 'batch_shell_materializer', 'inputKind': 'batch',
                   'templateDialect': '@@TOKEN@@', 'scaffold': False,
                   'limits': ['bounded-sftp-ir-v1', 'soap-decryption-only-with-archetype-feature', 'no-persistence', 'no-mail']},
+    BATCH_SHELL_PAYMENT: {'version': 1, 'planner': 'batch_shell_plan',
+                          'materializer': 'batch_shell_materializer', 'inputKind': 'batch',
+                          'templateDialect': '@@TOKEN@@', 'scaffold': False,
+                          'featureModules': ['rest-json-client', 'credential-decrypt-soap', 'sftp-transfer'],
+                          'limits': ['structure-only-or-bounded-sftp-ir-v1', 'rest-flow-steps-unsupported',
+                                     'soap-decryption-only-with-archetype-feature', 'no-persistence', 'no-mail']},
 }
 
 

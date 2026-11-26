@@ -676,7 +676,7 @@ def main() -> int:
                               explicit=cfg['target']['archetype'])
             arch = yaml.safe_load((ROOT / cfg['target']['archetype'] / 'archetype.yml').read_bytes())
             profile = profiles.resolve(arch)
-            if profile == profiles.BATCH_SHELL:
+            if profile in profiles.BATCH_PROFILES:
                 from batch_shell_plan import write_plan
                 return write_plan(ROOT, yaml, args.planning_input)
             if profile == profiles.JDBC_WAR:

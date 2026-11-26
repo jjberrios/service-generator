@@ -8,7 +8,7 @@ permissions:
   - {action: edit, resource: ".factory/services/*/implementation-plan.yml", effect: allow}
   - {action: edit, resource: ".factory/services/*/generation-parameters.yml", effect: allow}
   - {action: edit, resource: ".factory/services/*/full-planning-input.yml", effect: allow}
-  - {action: shell, resource: "*", effect: ask}
+  - {action: shell, resource: "*", effect: allow}
   - {action: shell, resource: "python .opencode/skills/plan-service-implementation/scripts/build_implementation_plan.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/plan-service-implementation/scripts/resolve_generation_parameters.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py run *", effect: allow}
@@ -36,6 +36,8 @@ Inherit routine reads/searches, scoped to approved plan inputs and excluding
 secrets/environment files. The orchestrator owns canonical checkpoint publication;
 serialize same-service `workspace_cli.py run` calls that write shared artifacts.
 Isolated invocations still require disjoint outputs to run in parallel.
+
+Required output checklist (claro-spring-ms Java 21): the plan must not gate or omit `.mvn/`, `mvnw`, `mvnw.cmd`, `Dockerfile`, `Jenkinsfile` and `config/` (deployment, ExternalSecret, configmap); the materializer always generates them, with `<<REQUIRED:name>>` placeholders for values lacking an approved source (reported, never invented, never a stop).
 
 Read root `AGENTS.md` and load `plan-service-implementation` before planning.
 Follow `service-workspace/question-policy.md`. Choose internal engineering names
@@ -86,6 +88,15 @@ The reference `checkstyle.xml` is a mandatory quality gate (D-014) for generated
 `qualityGates.checkstyle`, plan style-conformant code (annotation-array indentation, no `switch` right after
 `(`, locals near first use, named constants instead of magic numbers) and never weaken, suppress or exclude
 rules. A syntax parse is not Checkstyle; a gate that cannot run is `unverified`.
+
+Generic REST orchestration (claro-spring-ms 1.0.1): when `service-spec.yml` has
+`pattern: rest-orchestration-ir` with a closed IR, plan it with
+`.opencode/skills/plan-service-implementation/scripts/rest_orchestration_ir_plan.py <service> --archetype <archetype>`
+(through `workspace_cli.py run`). Selection is by spec shape, never by service name;
+it plans no persistence and no added dependency and stops on a not functionally
+ready spec or an unsupported IR element (see
+`materialize-full-service/docs/rest-orchestration-ir.md`). Do not create a new
+per-service backend for services this IR can express.
 
 Run the skill's script and stop after `.factory/implementation-plan.yml`
 and `.factory/generation-parameters.yml` are created and validated. Stop before

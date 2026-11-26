@@ -9,6 +9,8 @@ It reads the ignore list of MagicNumber from the project's own checkstyle.xml wh
 """
 from pathlib import Path
 import argparse
+import hashlib
+import json
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -189,9 +191,37 @@ def add_distance_findings(code: list[str], add):
             j = block_end + 1
 
 
-def lint_project(output: Path, checkstyle: Path | None = None) -> dict:
+def _cache_identity(ignore) -> str:
+    return hashlib.sha256((Path(__file__).read_bytes().hex() + repr(sorted(ignore))).encode('utf-8')).hexdigest()
+
+
+def _load_cache(cache_file, ignore):
+    if not cache_file:
+        return None
+    identity = _cache_identity(ignore)
+    try:
+        data = json.loads(Path(cache_file).read_text(encoding='utf-8'))
+        if isinstance(data, dict) and data.get('identity') == identity and isinstance(data.get('files'), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {'identity': identity, 'files': {}}
+
+
+def _save_cache(cache_file, data):
+    try:
+        Path(cache_file).parent.mkdir(parents=True, exist_ok=True)
+        Path(cache_file).write_text(json.dumps(data, sort_keys=True), encoding='utf-8')
+    except OSError:
+        pass  # the cache is an optimization only
+
+
+def lint_project(output: Path, checkstyle: Path | None = None, cache_file: Path | None = None) -> dict:
+    """`cache_file` (optional) keeps per-file findings keyed by path + content hash + lint code + ignore list, so only new or
+    changed files are linted again. Results are identical with or without it."""
     output = Path(output)
     ignore = ignored_numbers(checkstyle or (output / 'src/main/resources/checkstyle.xml'))
+    cache, fresh = _load_cache(cache_file, ignore), {}
     findings, files = [], 0
     for source_set in ('src/main/java', 'src/test/java'):
         for path in sorted((output / source_set).rglob('*.java')) if (output / source_set).is_dir() else []:
@@ -199,7 +229,15 @@ def lint_project(output: Path, checkstyle: Path | None = None) -> dict:
             if EXCLUDED.search(rel):
                 continue
             files += 1
-            findings += lint_text(rel, path.read_text(encoding='utf-8'), ignore)
+            text = path.read_text(encoding='utf-8')
+            key = rel + '\0' + hashlib.sha256(text.encode('utf-8')).hexdigest()
+            found = cache['files'].get(key) if cache else None
+            if found is None:
+                found = lint_text(rel, text, ignore)
+            fresh[key] = found
+            findings += found
+    if cache is not None:
+        _save_cache(cache_file, {**cache, 'files': fresh})
     by_rule = {}
     for f in findings:
         by_rule[f['rule']] = by_rule.get(f['rule'], 0) + 1

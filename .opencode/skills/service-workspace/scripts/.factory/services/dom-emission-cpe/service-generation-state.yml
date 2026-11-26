@@ -1,0 +1,11 @@
+schemaVersion: 1
+targetService: dom-emission-cpe
+failure:
+  stage: preflight
+  fingerprint: fbc98b46e96d405c8319a5ec1d45f0c1ed51deee2a47c0fe612cc06bd5c3d796
+  blockers:
+  - check: archetype
+    kind: invalid input
+    detail: no archetype selected in the checkpoint (never defaulted)
+  repeated: false
+  recordedAt: '2026-11-26T21:05:11.401701Z'

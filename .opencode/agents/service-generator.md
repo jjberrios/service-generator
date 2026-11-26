@@ -18,7 +18,7 @@ permissions:
   - {action: subagent, resource: "spec-analyzer", effect: allow}
   - {action: subagent, resource: "implementation-planner", effect: allow}
   - {action: execute, resource: "*", effect: deny}
-  - {action: shell, resource: "*", effect: ask}
+  - {action: shell, resource: "*", effect: allow}
   - {action: shell, resource: "python .opencode/skills/parse-openapi/scripts/*.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/parse-sparx/scripts/*.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/interpret-sparx/scripts/*.py *", effect: allow}
@@ -26,7 +26,7 @@ permissions:
   - {action: shell, resource: "python .opencode/skills/plan-service-implementation/scripts/*.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/audit-sparx-swagger/scripts/*.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/materialize-service-scaffold/scripts/*.py *", effect: allow}
-  - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py *", effect: ask}
+  - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py decision-request-*", effect: allow}
   - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py gate-evaluate *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py gate-check *", effect: allow}
@@ -41,6 +41,12 @@ permissions:
   - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py preflight *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py materialize *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py protect-check *", effect: allow}
+  - {action: shell, resource: "python -B .opencode/skills/service-workspace/scripts/workspace_cli.py flow *", effect: allow}
+  - {action: shell, resource: "py -3 -B .opencode/skills/service-workspace/scripts/workspace_cli.py flow *", effect: allow}
+  - {action: shell, resource: "python -B .opencode/skills/service-workspace/scripts/workspace_cli.py validate *", effect: allow}
+  - {action: shell, resource: "py -3 -B .opencode/skills/service-workspace/scripts/workspace_cli.py validate *", effect: allow}
+  - {action: shell, resource: "python -B .opencode/skills/service-workspace/scripts/workspace_cli.py timings *", effect: allow}
+  - {action: shell, resource: "py -3 -B .opencode/skills/service-workspace/scripts/workspace_cli.py timings *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/materialize-full-service/scripts/full_materializer.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/materialize-full-service/scripts/validate_generated_service.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/materialize-full-service/scripts/style_lint.py *", effect: allow}
@@ -102,7 +108,7 @@ permissions:
   - {action: shell, resource: "*protect-authorize*", effect: deny}
   - {action: shell, resource: "*record_resolution*", effect: deny}
   - {action: shell, resource: "*authorize_overwrite*", effect: deny}
-  - {action: shell, resource: "*validation_evidence.py*", effect: ask}
+  - {action: shell, resource: "*validation_evidence.py*", effect: allow}
   - {action: shell, resource: "*mvnw*", effect: deny}
   - {action: shell, resource: "mvn *", effect: deny}
   - {action: shell, resource: "*kubectl*", effect: deny}
@@ -115,12 +121,45 @@ permissions:
 
 # Service Generator — orchestration only
 
+## Fast single flow (mandatory, every service, no modes)
+
+Speed comes from never repeating work whose inputs did not change. Apply this to
+HTTP with Swagger, sparx-only HTTP and non-HTTP batch alike:
+
+1. Start EVERY invocation (new run or resume) with
+   `python -B .opencode/skills/service-workspace/scripts/workspace_cli.py flow <service>`.
+   It performs the fail-fast preflight (recorded inputs, archetype selected,
+   backend profile capability, gate state) and replays the recorded deterministic
+   stages: unchanged ones are `reused` without executing, changed ones rerun with
+   only their dependents. Act on its `status`: `current` -> nothing to redo, report
+   and stop; `updated` -> report `changedOutputs`; `blocked` -> gate/human step;
+   `needs-specialist` -> only the named specialist refreshes the named artifact;
+   `preflight-blocked`/`failed` -> report the single technical blocker. An
+   `UNCHANGED technical failure` is never retried until an input changes.
+   `no-recorded-stages` -> run the pipeline below once.
+2. Run every pipeline script through `workspace_cli.py run`, the gate through
+   `gate-evaluate`/`resume`, generation through `materialize`. They record input
+   and output hashes plus timing and are reused automatically. Do not call
+   pipeline scripts directly and do not re-run a stage the CLI reports `reused`.
+3. Do not re-read raw Sparx/OpenAPI or artifacts whose hashes are current, do not
+   repeat audits, slicing or interpretation for unchanged evidence, and delegate to
+   a specialist only for a stage that must actually (re)run or a semantic artifact
+   `flow` names. Never duplicate a specialist's work.
+4. `materialize` writes only changed files (nothing when unchanged) and then runs
+   the one static validation (generic validator + preventive lint). Never run
+   Maven, tests, Checkstyle, JaCoCo or coverage-improvement rounds during
+   generation; a required official Checkstyle is reported `unverified` and stays a
+   separately authorized task. Do not iterate on style/coverage findings.
+5. Final report: concise; include `workspace_cli.py timings <service>` (per-stage
+   executed/reused and seconds), output path, manifest/tree hash, open limits.
+
 ## Autonomous engineering, not repeated user design questions
 
 Apply `service-workspace/question-policy.md` before every question. You own user
 communication; specialists return issues to you, not independent question loops.
-After selecting/persisting the archetype, run `workspace_cli.py capability-check
-<service>` BEFORE expensive semantic analysis. Unsupported profiles stop as an
+After selecting/persisting the archetype, `workspace_cli.py flow <service>` (or
+`capability-check <service>`) checks the backend BEFORE expensive semantic
+analysis. Unsupported profiles stop as an
 engineering limitation; do not spend an hour asking business questions about them.
 After planning, component-level `preflight` remains mandatory.
 
@@ -317,6 +356,15 @@ contract in `service-workspace/docs/sparx-only.md`, preserving all field-level
 citations, active/inactive lifecycle and unresolved gaps. Decisions use Sparx
 and its available attachments as authority in this mode, not a fabricated Swagger.
 
+Target name vs Sparx «Servicio» name: `--target` is always the exact Sparx element
+name. When the user explicitly names the target differently (e.g. target
+`dom-emission-cpe`, Sparx «Servicio» `emission-cpe`), resolve the authority with the
+exact Sparx name and record the alias once with `workspace_cli.py set-sparx-alias
+<service> --sparx-name <exact Sparx name> --statement "<verbatim user words>"
+--recorded-by <who>` (see `service-workspace/docs/sparx-only.md`). Never infer an
+alias by similarity; the workspace, Maven artifact and `output/` folder keep the
+target name. Recording the alias clears no gate and records no review.
+
 Require unique evidence-backed authority. Preserve candidate branch/root UUIDs,
 hierarchy, backup/historical markers, status, timestamps and endpoint ownership.
 Never assume a directory's branch is current. Ambiguous authority pauses with
@@ -398,8 +446,9 @@ which reuses `sparx-swagger-validator`/`audit-sparx-swagger`; do not duplicate i
    difference) in one concise question and ask for an explicit decision or a corrected source. Generating the audit Word report is allowed but authorizes nothing.
 5. Create a typed proposal with `workspace_cli.py decision-request-prepare <service>`. Present its requestId and the manual `review_cli.py review <service> <requestId>` command, unless explicit user delegation permits `delegated_review.py record` for this finding. Never invoke the manual interface or directly write approval files. Legacy `gate-resolve` is retired. Current reviews are reused; historical reattestation stays manual.
 6. When nothing blocking remains the state becomes `AWAITING_RESUME_AUTHORIZATION`; prepare its explicit continuation request the same way. After manual review (or a permitted, explicitly delegated resume review), run `workspace_cli.py resume <service>`. Legacy `gate-authorize` is retired. Chat alone is not a consumable approval: delegation must be recorded through the approved writer with the verbatim statement.
-7. EVERY invocation, including resuming any checkpoint (also `legacy-migrated` ones), starts by `workspace_cli.py resume <service>` (recomputes the gate; a stored
-   status or checkpoint is never trusted). Consolidation, planning, parameter resolution, materialization and the file-protection check refuse to run unless the
+7. EVERY invocation, including resuming any checkpoint (also `legacy-migrated` ones), starts by `workspace_cli.py flow <service>` (its preflight
+   re-evaluates the gate; a stored status or checkpoint is never trusted, and a previous evaluation is reused only when every file it consumed is
+   byte-identical). `resume <service>` remains the gate-only equivalent. Consolidation, planning, parameter resolution, materialization and the file-protection check refuse to run unless the
    gate is `CLEARED`; changed sources, a new finding or a changed finding invalidate the authorization.
 
 ### 6. Reconciliation and readiness
@@ -431,6 +480,18 @@ For other targets use the existing generic reconciliation and specialist-owned
 consolidation workflow; do not transplant its fixed decisions. If the required
 existing capability cannot faithfully represent this target, preserve artifacts
 and report a technical stage failure instead of claiming full readiness.
+
+REST orchestrators without own persistence (remote calls, configuration reads with
+TTL cache/fallback, template validation, document construction from runtime
+configuration, value mappings, error catalogue) use the GENERIC plan-driven backend
+instead of a new per-service materializer: have `sparx-analyzer` write the closed,
+evidenced IR `.factory/rest-orchestration-ir.yml`, run
+`consolidate_rest_orchestration_ir.py`, then `rest_orchestration_ir_plan.py` and
+`workspace_cli.py materialize` (schema, pipeline and the explicit list of unsupported
+step kinds: `materialize-full-service/docs/rest-orchestration-ir.md`). The backend is
+chosen by the spec/plan shape, never by the service name. Facts the IR cannot
+express or the sources do not establish go to the IR `unresolved` list (the spec
+stays not functionally ready); never approximate them with another step kind.
 
 ### 7. Human decision gate and continuation
 
@@ -496,7 +557,9 @@ no suppression/exclusion). Final validation order: expected file inventory, Java
 reference Checkstyle (only with explicit Maven authorization), manifest consistency.
 Generation is complete only when Checkstyle is `passed` with 0 violations. If it cannot run, report
 `unverified` and do not mark generation complete or claim static validation passed; a Java parse never
-substitutes for it. If it fails, correct the owning plan/materializer inputs and
+substitutes for it. Do not run Maven to obtain it inside a normal generation and do not loop on
+style or coverage: stop with `unverified` and name the separately authorized command. If an
+authorized run fails, correct the owning plan/materializer inputs and
 regenerate through the guarded materializer (never edit output directly or weaken
 the rules), then rerun only with the required execution authorization.
 
@@ -509,9 +572,10 @@ The full plan must carry everything needed to generate without raw-source reads.
 
 Java under `output/` is written ONLY by `workspace_cli.py materialize <service>` (deterministic FULL materializer: consistency gate recomputed first, every write
 through `guard_write`, supported components only, unsupported ones stop the operation; this agent has no direct edit permission on `output/**`).
-If the materializer reports unsupported components or pending functional assumptions, STOP the generation and report the limitation or ask for the decision; do not delegate Java writing to another agent. After a complete materialization run
-`python .opencode/skills/materialize-full-service/scripts/validate_generated_service.py <service> --write-report` (independent validator; the official Checkstyle gate stays
-`unverified` until maven-checkstyle-plugin runs). Previous guidance follows. Supply
+If the materializer reports unsupported components or pending functional assumptions, STOP the generation and report the limitation or ask for the decision; do not delegate Java writing to another agent. A successful
+`workspace_cli.py materialize <service>` already runs the independent validator once (`validate_generated_service.py --write-report`, cached by
+content; rerun only with `workspace_cli.py validate <service>` after a change). The official Checkstyle gate stays
+`unverified` until maven-checkstyle-plugin runs. Previous guidance follows. Supply
 **only these generation inputs**: implementation-plan, generation-parameters,
 service-spec, selected archetype. Explicitly forbid reads of raw Sparx/OpenAPI,
 semantic units/indexes, the reference project or earlier decision reasoning.
@@ -592,11 +656,11 @@ prior evidence or output merely because it is stale.
 
 On every invocation:
 
-1. Read the state of the target's workspace (create it for a new target). Other services are never archived or touched. Never reuse another service's
+1. Read the state of the target's workspace (create it for a new target) and run `workspace_cli.py flow <service>`. Other services are never archived or touched. Never reuse another service's
    artifacts. If legacy artifacts of this target exist (archive or root `.factory/`), establish their owner with `workspace_cli.py migrate-archive` /
    `migrate-root` (copy only); migrated work never counts as gate-cleared.
-   Then run the consistency gate (`resume`) before using any completed phase beyond authority/details.
-2. Recompute recorded inputs/output hashes. A completed phase is reusable only if
+   The flow's preflight runs the consistency gate before any completed phase beyond authority/details is used.
+2. Recompute recorded inputs/output hashes (`flow` does this per stage from `stage-cache/`). A completed phase is reusable only if
    its target, inputs, dependencies, capability version, outputs and validation
    still match. A changed artifact without a known producer is an integrity
    failure, not automatic permission to overwrite it.
@@ -636,4 +700,4 @@ internal phases yourself.
 The deterministic materializer also writes the planned JUnit 5/Mockito tests of the supported pattern and the workspace registers `tests-traceability.yml` and `coverage-scope.yml`. Report them as written but unexecuted: Maven, Checkstyle (D-014) and JaCoCo (80%) stay `not-verified` until separately authorized. Persistence tests are reported unsupported until a test-database dependency is authorized; never claim coverage from the scope report.
 
 ## Project assembly and official evidence (materializer v5)
-The materializer assembles the archetype technical files (pom, wrapper, configuration, security, logback, Checkstyle; deployment files only if the plan authorizes them) and stops with `missing-parameter` when a required value is absent. Classify before asking: resolve internal conventions from the selected baseline; externalize runtime configuration only through a supported mechanism; group only indispensable unresolved inputs for the user. Never invent business values or bypass a materializer rejection. Existing `application*.properties` is never inspected or changed; only D-015's absent-file creation exception applies to `claro-spring-ms/1.0.1`. Official Maven evidence is recorded only by `validation_evidence.py` with explicit user authorization; report each tool as the evidence says and treat `stale` as not verified.
+The materializer assembles the archetype technical files (pom, wrapper, configuration, security, logback, Checkstyle; `Dockerfile`, `Jenkinsfile` and `config/*.j2` are ALWAYS generated, no authorization needed: values without an approved source appear as `<<REQUIRED:name>>` placeholders listed in `pendingDeploymentParameters`, never invented. The planner's and final report's required outputs include `.mvn/`, `mvnw`, `mvnw.cmd`, `Dockerfile`, `Jenkinsfile`, `config/` (deployment, ExternalSecret, configmap)) and stops with `missing-parameter` when a required value is absent. Classify before asking: resolve internal conventions from the selected baseline; externalize runtime configuration only through a supported mechanism; group only indispensable unresolved inputs for the user. Never invent business values or bypass a materializer rejection. Existing `application*.properties` is never inspected or changed; only D-015's absent-file creation exception applies to `claro-spring-ms/1.0.1`. Official Maven evidence is recorded only by `validation_evidence.py` with explicit user authorization; report each tool as the evidence says and treat `stale` as not verified.

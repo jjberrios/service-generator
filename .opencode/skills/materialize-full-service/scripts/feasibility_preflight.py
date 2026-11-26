@@ -86,6 +86,11 @@ def evaluate(repo, service, *, supported_only=False, assemble=True):
             preview = rom.preflight(repo, service, plan, add)
             result['backendPreview'] = {k: preview[k] for k in ('status', 'payloadTreeSha256') if k in preview}
             return finish()
+        if profile == ac.LEGACY_JPA and (plan.get('plan') or {}).get('pattern') == 'rest-orchestration-ir':
+            import rest_orchestration_ir_materializer as rim
+            preview = rim.preflight(repo, service, plan, add)
+            result['backendPreview'] = {k: preview[k] for k in ('status', 'payloadTreeSha256') if k in preview}
+            return finish()
 
         operations = (plan.get('api') or {}).get('operations') if profile == ac.LEGACY_JPA else plan.get('operations', [])
         if not isinstance(operations, list):
@@ -116,13 +121,15 @@ def evaluate(repo, service, *, supported_only=False, assemble=True):
         for op in plan.get('incompleteOperations', []):
             add(op.get('operationId', str(op)) if isinstance(op, dict) else op,
                 'operation', 'unsupported', 'implementation-plan.incompleteOperations')
-        if profile == ac.BATCH_SHELL:
+        if profile in ac.BATCH_PROFILES:
             import batch_shell_materializer as batch
             b = plan.get('batch') or {}
-            if batch.structure_only(b) or batch.ports_flow(b):
+            accepted = batch.limitations_accepted(b)
+            if batch.structure_only(b) or (batch.ports_flow(b) and not accepted):
                 add('batch-flow', 'behavior', 'unsupported', f'Batch scope {b.get("scope")} is functionally incomplete')
             for omitted in b.get('omittedBehavior', []):
-                add(str(omitted), 'behavior', 'unsupported', 'batch.omittedBehavior')
+                if not accepted:
+                    add(str(omitted), 'behavior', 'unsupported', 'batch.omittedBehavior')
             def steps(items):
                 for step in items:
                     add(step['id'], 'batch-step', 'unknown', 'Awaiting complete batch planner and renderer validation')

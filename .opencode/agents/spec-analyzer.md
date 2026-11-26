@@ -5,7 +5,7 @@ permissions:
   - {action: edit, resource: "*", effect: deny}
   - {action: edit, resource: ".factory/service-spec.yml", effect: allow}
   - {action: edit, resource: ".factory/services/*/service-spec.yml", effect: allow}
-  - {action: shell, resource: "*", effect: ask}
+  - {action: shell, resource: "*", effect: allow}
   - {action: shell, resource: "python .opencode/skills/reconcile-service-spec/scripts/reconcile_specs.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py run *", effect: allow}
   - {action: shell, resource: "python -B .opencode/skills/reconcile-service-spec/scripts/reconcile_specs.py *", effect: allow}

@@ -86,6 +86,23 @@ def load_toc(data_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]
     return packages, elements, hashes
 
 
+METHOD_NAME_RE = re.compile(r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)[ -](/\S+|[^\s/]+/\S*)")
+
+
+def method_route(name: str) -> tuple[str, str] | None:
+    """``METHOD-path`` / ``METHOD path`` element name -> (METHOD, path with exactly one leading slash).
+
+    Deterministic syntactic normalization only: a missing leading slash is restored when the name is
+    otherwise a multi-segment route (``POST-api/v1/x``); nothing else is rewritten (no case folding,
+    no fuzzy or prefix matching, single bare words are never treated as routes).
+    """
+    match = METHOD_NAME_RE.fullmatch(name)
+    if not match:
+        return None
+    path = match[2]
+    return match[1], path if path.startswith("/") else "/" + path
+
+
 def tokens(name: str) -> list[str]:
     return [t for t in re.split(r"[^A-Za-z0-9]+", fold(name)) if t]
 
@@ -249,16 +266,18 @@ def main() -> int:
         if args.sparx_only:
             branch_operations = []
             for row in method_rows:
-                match = re.fullmatch(r'(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)[ -](/\S+)', row['name'])
-                if row['parentId'] in service_ids and match:
-                    branch_operations.append({'method': match[1], 'path': match[2], 'operationId': None})
+                route = method_route(row['name'])
+                if row['parentId'] in service_ids and route:
+                    branch_operations.append({'method': route[0], 'path': route[1], 'operationId': None})
         for op in branch_operations:
             literal = f"{op['method']}-{op['path']}"
-            hits = [m for m in method_rows if m["name"] in (literal, f"{op['method']} {op['path']}")]
+            hits = [m for m in method_rows if method_route(m["name"]) == (op["method"], op["path"])]
             if args.sparx_only:
                 hits = [m for m in hits if m['parentId'] in service_ids]
             segment = op["path"].rstrip("/").rsplit("/", 1)[-1]
             matched_by = "literal-method-path"
+            if hits and all(m["name"] not in (literal, f"{op['method']} {op['path']}") for m in hits):
+                matched_by = "method-path-leading-slash-normalized"
             if not hits and authority_decision and not is_complement:
                 hits = [m for m in method_rows if m["name"] == segment and m["parentId"] in service_ids]
                 matched_by = "method-name-owned-by-target-service"
@@ -294,7 +313,7 @@ def main() -> int:
                     entry["ambiguity"] = "multiple Sparx method elements share the literal name in this branch"
             branch_ops.append(entry)
         sparx_only = [element_view(m, root) for m in method_rows
-                      if m["parentId"] in service_ids and all(m["name"] not in (f"{o['method']}-{o['path']}", f"{o['method']} {o['path']}") for o in branch_operations)
+                      if m["parentId"] in service_ids and all(method_route(m["name"]) != (o["method"], o["path"]) for o in branch_operations)
                       and not (authority_decision and any(m["name"] == o["path"].rstrip("/").rsplit("/", 1)[-1] for o in operations))]
         branches.append({
             "branchRootId": branch_id, "branchRootGuid": package["guid"], "name": package["name"], "page": package["page"],
@@ -305,8 +324,7 @@ def main() -> int:
                          "service": page_metadata(service["page"], root)},
             "operations": branch_ops, "sparxOnlyMethods": sparx_only,
             **({'unresolvedHttpMethods': [element_view(m, root) for m in method_rows
-                 if m['parentId'] in service_ids and not re.fullmatch(
-                     r'(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)[ -](/\S+)', m['name'])]}
+                 if m['parentId'] in service_ids and not method_route(m['name'])]}
                if args.sparx_only else {}),
         })
 

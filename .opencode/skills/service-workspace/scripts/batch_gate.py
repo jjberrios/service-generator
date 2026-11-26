@@ -7,8 +7,10 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'plan-service-implementation' / 'scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import batch_evidence
-from batch_shell_contract import PROFILE, features_of, require, validate
+import service_identity
+from batch_shell_contract import PROFILES, features_of, require, validate
 
 
 def evaluate(ws, repo, service, gate):
@@ -26,12 +28,12 @@ def evaluate(ws, repo, service, gate):
         root = repo / path
         require(root.resolve().is_relative_to((repo / 'archetypes').resolve()), 'archetype escapes repository')
         arch = gate.load(root / 'archetype.yml') or {}
-        require((arch.get('generation') or {}).get('profile') == PROFILE
+        require((arch.get('generation') or {}).get('profile') in PROFILES
                 and arch.get('generationOwnership', {}).get('apiContract') == 'not-applicable-non-http-batch',
                 'selected archetype is not a non-HTTP batch')
         require(spec.get('service') == {'name': service, 'profile': 'batch-shell'}, 'batch service identity required')
         require(not (ws / 'openapi-spec.yml').exists(), 'batch workspace must not silently ignore an OpenAPI contract')
-        batch = validate(spec.get('batch'), features_of(arch.get('generation') or {}))
+        batch = validate(spec.get('batch'), features_of(arch.get('generation') or {}), (arch.get('generation') or {}).get('profile'))
         require(sparx.get('service') == spec['service'] and sparx.get('batch') == batch,
                 'batch IR must equal the authoritative normalized Sparx behavior')
         require(not any((spec.get('unresolved') or {}).values()) and not any((sparx.get('unresolved') or {}).values()),
@@ -44,7 +46,11 @@ def evaluate(ws, repo, service, gate):
         flat = lambda name: ''.join(ch for ch in str(name).lower() if ch.isalnum())
         require(authority.get('kind') == 'sparx-target-authority' and (authority.get('hierarchySources') or {}).get('openapi') is None,
                 'authority must be produced by resolve_target_authority.py --non-http')
-        require(flat(authority.get('target', {}).get('name')) == flat(service) and selection.get('status') == 'resolved'
+        if service_identity.declared(state, service):
+            service_identity.check_authority(state, service, authority)
+        else:
+            require(flat(authority.get('target', {}).get('name')) == flat(service), 'resolved target-local Sparx authority required')
+        require(selection.get('status') == 'resolved'
                 and selection.get('authoritativeBranchRootId') is not None, 'resolved target-local Sparx authority required')
         for binding in batch['sourceBindings']:
             source = repo / binding['path']
@@ -55,7 +61,8 @@ def evaluate(ws, repo, service, gate):
                   (('sparxSpecSha256', 'sparx-spec.yml'), ('authoritySha256', 'sparx-target-authority.yml'))}
         hashes['archetypeSha256'] = gate.sha_bytes((root / 'archetype.yml').read_bytes())
         review = gate.load(ws / 'consistency/batch-review.yml') or {}
-        result['evaluationHash'] = gate.digest({'service': service, 'hashes': hashes, 'review': review, 'sources': batch['sourceBindings']})
+        result['evaluationHash'] = gate.digest({'service': service, 'hashes': hashes, 'review': review, 'sources': batch['sourceBindings'],
+                                                **service_identity.digest_fields(state, service)})
         if review.get('reviewed') is not True or not str(review.get('reviewedBy', '')).strip() or review.get('reviewedAgainst') != hashes:
             result['status'] = gate.SEMANTIC_REVIEW_PENDING
             result['problems'] = ['batch semantic review absent or stale (including selected archetype)']

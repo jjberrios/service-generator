@@ -164,3 +164,8 @@ path-parameter shape declared in the definition. Nothing else is invented; stric
 ## REST orchestration consolidation
 
 `scripts/consolidate_rest_integration.py` (run via `workspace_cli.py run <service> ...`, gate enforced) writes `sparx-spec.yml` and service-spec.yml (kind `rest-orchestration-v1`) from `openapi-spec.yml` + the authoritative endpoint detail using closed literal patterns; uncovered statements become blocking ambiguities, unspecified mappings are listed under `unspecifiedMappings`. Error shapes come only from OpenAPI examples.
+
+
+## Generic REST-orchestration IR consolidation
+
+`scripts/consolidate_rest_orchestration_ir.py` (run via `workspace_cli.py run <service> ...`, gate enforced) merges `.factory/rest-orchestration-ir.yml` (closed IR written by the Sparx interpretation, schema in `materialize-full-service/docs/rest-orchestration-ir.md`) into the reconciled `service-spec.yml` (`pattern: rest-orchestration-ir`). It validates the vocabulary, grounds every evidence literal in its hash-checked source inside the target-local attachment closure, requires the IR operations/headers/parameters/body to equal the reconciled contract, and sets `readiness.functionalGenerationReady` only without IR `unresolved` items and with a strictly ready base spec (`restOrchestrationBlockers` otherwise). It uses the checkpoint target name (and its explicit Sparx alias, if recorded); nothing is defaulted.

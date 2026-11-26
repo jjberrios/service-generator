@@ -33,6 +33,7 @@ class BatchShellFixture:
     """Shared setup/helpers only: never inherit executable tests between suites."""
     ARCH = 'archetypes/claro-java-8-shell/v1.0.0'
     FILES = 15
+    ARCH_IDENTITY = {}
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='batch-shell-test-')
@@ -46,6 +47,7 @@ class BatchShellFixture:
         shutil.copytree(REPO / self.arch_rel, self.arch)
         arch = yaml.safe_load((self.arch / 'archetype.yml').read_bytes())
         arch['identity']['generationEnabled'] = True  # fixture-only authorization, never the real archetype
+        arch['identity'].update(self.ARCH_IDENTITY)
         dump(self.arch / 'archetype.yml', arch)
         source = self.repo / 'input/sparx/flow.htm'
         source.parent.mkdir(parents=True)

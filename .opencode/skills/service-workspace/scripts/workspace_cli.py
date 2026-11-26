@@ -6,8 +6,12 @@
   workspace_cli.py status <service>
   workspace_cli.py migrate-archive <service> <archive-dir>
   workspace_cli.py migrate-root
-  workspace_cli.py run <service> <script> [args...]           (existing pipeline scripts against the workspace; post-gate scripts need a cleared gate)
-  workspace_cli.py gate-evaluate <service>                    (recompute the audit; writes consistency/findings.yml, gate.yml and the checkpoint)
+  workspace_cli.py flow <service>                             (FIRST command of every invocation: fail-fast preflight + gate currency +
+                                                              content-hash reuse/re-execution of the recorded stages + timing summary)
+  workspace_cli.py timings <service>                          (per-stage executed|reused counts and seconds of the latest executions)
+  workspace_cli.py run <service> <script> [args...]           (existing pipeline scripts against the workspace; post-gate scripts need a cleared gate;
+                                                              reused without executing when every consumed input and produced output is unchanged)
+  workspace_cli.py gate-evaluate <service>                    (audit + gate; reused only when every consumed file is byte-identical)
   workspace_cli.py gate-resolve <service> <item-id> --disposition D --justification T --approved-by NAME [--scope S ...] [--decision ID]
   workspace_cli.py gate-authorize <service> --by NAME --statement "user words"
   workspace_cli.py gate-check <service>                       (exit 3 unless CLEARED)
@@ -15,7 +19,9 @@
   workspace_cli.py preflight <service>                        (read-only YAML feasibility; exit 4 unless all mandatory requirements supported)
   workspace_cli.py capability-check <service>                 (early read-only backend profile check, no gate required)
   workspace_cli.py question-triage <service> --input <file.yml> (workspace-relative issue list; routing only, never approval)
-  workspace_cli.py materialize <service> [--supported-only] [--dry-run] [--no-assemble]   (deterministic FULL materializer; gate and file protection enforced inside)
+  workspace_cli.py materialize <service> [--supported-only] [--dry-run] [--no-assemble]   (deterministic FULL materializer; gate and file protection enforced inside;
+                                                              writes only changed files, then one static validation; nothing at all when unchanged)
+  workspace_cli.py validate <service>                         (generic validator + preventive lint once per output content; Checkstyle stays unverified)
   workspace_cli.py protect-check <service> --plan <implementation-plan.yml>   (exit 3 when manual content would be overwritten)
   workspace_cli.py protect-authorize <service> <relative-path> --by NAME --reason TEXT
   workspace_cli.py decision-request-create <service> --proposal <workspace-relative.yml>
@@ -24,6 +30,8 @@
   workspace_cli.py decision-request-context <service> [--purpose PURPOSE | --request REQUEST_ID]
   workspace_cli.py decision-request-status <service> <request-id>
   workspace_cli.py decision-request-stale <service>
+  workspace_cli.py set-sparx-alias <service> --sparx-name NAME --statement "verbatim user words" --recorded-by WHO
+                                                              (explicit target/Sparx «Servicio» name alias; clears no gate, records no review)
 
 Decision requests are proposals only. Legacy approval commands are retired;
 use the separate manual review_cli.py. Model B does NOT close H-02.
@@ -47,7 +55,7 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('list')
     sub.add_parser('resolve-sparx').add_argument('path')
-    for name in ('init', 'status', 'gate-evaluate', 'gate-check', 'resume', 'preflight', 'capability-check'):
+    for name in ('init', 'status', 'gate-evaluate', 'gate-check', 'resume', 'preflight', 'capability-check', 'flow', 'timings', 'validate'):
         sub.add_parser(name).add_argument('service')
     qt = sub.add_parser('question-triage')
     qt.add_argument('service')
@@ -89,6 +97,11 @@ def main(argv=None) -> int:
     pa.add_argument('path')
     pa.add_argument('--by', required=True)
     pa.add_argument('--reason', required=True)
+    al = sub.add_parser('set-sparx-alias')
+    al.add_argument('service')
+    al.add_argument('--sparx-name', required=True)
+    al.add_argument('--statement', required=True)
+    al.add_argument('--recorded-by', required=True)
     import decision_context as dc
     for name in ('decision-request-create', 'decision-request-prepare', 'decision-request-list', 'decision-request-show',
                  'decision-request-context', 'decision-request-status', 'decision-request-stale'):
@@ -157,12 +170,16 @@ def main(argv=None) -> int:
         elif args.command == 'migrate-archive':
             print(yaml.safe_dump(mig.migrate_archived_run(repo, Path(args.archive), args.service)))
         elif args.command == 'run':
-            done = wsm.run_script(ws, Path(args.script), args.args, timeout=args.runner_timeout)
-            sys.stdout.write(done.stdout)
-            sys.stderr.write(done.stderr)
+            import stage_flow
+            done, outcome = stage_flow.run_stage(ws, Path(args.script), args.args, timeout=args.runner_timeout)
+            _emit(sys.stdout, done.stdout)
+            _emit(sys.stderr, done.stderr)
+            if outcome != 'executed':
+                print(f'workspace_cli: stage {outcome} (content-hash match; nothing executed)', file=sys.stderr)
             return done.returncode
         elif args.command == 'gate-evaluate':
-            result = ws.refresh_gate()
+            import stage_flow
+            result, _ = stage_flow.gate_evaluate(ws)
             print(yaml.safe_dump({k: result[k] for k in ('status', 'counts', 'evaluationHash')} | {'blocking': [{k: i[k] for k in ('id', 'category', 'element')} for i in result['blocking']], 'topics': result['topics'], 'coveredByDecision': [{'id': i['id'], 'decision': i['coveredBy']['decisionId']} for i in result['coveredByDecision']], 'coverageProblems': result['coverageProblems']}, allow_unicode=True, sort_keys=False))
             return 0 if result['status'] == gate.CLEARED else 3
         elif args.command == 'gate-resolve':
@@ -172,12 +189,24 @@ def main(argv=None) -> int:
             print(yaml.safe_dump(gate.authorize(ws.dir, repo, ws.service, args.by, args.statement), allow_unicode=True))
             ws.refresh_gate()
         elif args.command == 'gate-check':
-            gate.check_cleared(ws.dir, repo, ws.service)
+            import stage_flow
+            stage_flow.gate_check(ws)
             print('CLEARED')
         elif args.command == 'resume':
-            result = ws.resume()
+            import stage_flow
+            result = ws.resume(lambda: stage_flow.sc.StageCache(ws).call('consistency-gate', ['gate-evaluate'],
+                                                                         lambda: gate.evaluate(ws.dir, ws.repo, ws.service))[0])
             print(json.dumps({'resumable': result['resumable'], 'status': result['gate']['status']}))
             return 0 if result['resumable'] else 3
+        elif args.command == 'flow':
+            import stage_flow
+            report = stage_flow.flow(ws)
+            timing = report.pop('timing')
+            _emit(sys.stdout, stage_flow.format_compact(report, timing) + '\n')
+            return 0 if report['status'] in ('current', 'updated') else 3 if report['status'] in ('blocked', 'needs-specialist') else 4
+        elif args.command == 'timings':
+            import stage_cache
+            _emit(sys.stdout, stage_cache.format_summary(stage_cache.summary(ws.state())) + '\n')
         elif args.command == 'preflight':
             scripts = Path(__file__).resolve().parents[2] / 'materialize-full-service' / 'scripts'
             sys.path.insert(0, str(scripts))
@@ -187,8 +216,26 @@ def main(argv=None) -> int:
             print(yaml.safe_dump(report, allow_unicode=True, sort_keys=False))
             return 0 if report['feasible'] else 4
         elif args.command == 'materialize':
-            script = Path(__file__).resolve().parents[2] / 'materialize-full-service' / 'scripts' / 'full_materializer.py'
-            done = subprocess.run([sys.executable, str(script), args.service] + (['--supported-only'] if args.supported_only else []) + (['--dry-run'] if args.dry_run else []) + (['--no-assemble'] if getattr(args, 'no_assemble', False) else []), cwd=repo)
+            import stage_flow
+            done, outcome = stage_flow.materialize(ws, supported_only=args.supported_only, dry_run=args.dry_run, assemble=not getattr(args, 'no_assemble', False))
+            _emit(sys.stdout, done.stdout)
+            _emit(sys.stderr, done.stderr)
+            if outcome != 'executed':
+                print(f'workspace_cli: materialization {outcome} (plan/spec/parameters/archetype/output unchanged; nothing written)', file=sys.stderr)
+            if done.returncode != 0 or args.dry_run:
+                return done.returncode
+            checked, checked_outcome = stage_flow.validate(ws)
+            _emit(sys.stdout, f'static-validation: {checked_outcome} exit={checked.returncode}\n')
+            if checked.returncode != 0:
+                _emit(sys.stderr, checked.stdout[-4000:] + checked.stderr[-2000:])
+            return checked.returncode
+        elif args.command == 'validate':
+            import stage_flow
+            done, outcome = stage_flow.validate(ws)
+            _emit(sys.stdout, done.stdout)
+            _emit(sys.stderr, done.stderr)
+            if outcome != 'executed':
+                print(f'workspace_cli: static validation {outcome} (output and inputs unchanged)', file=sys.stderr)
             return done.returncode
         elif args.command == 'protect-check':
             plan = yaml.safe_load(args.plan.read_bytes())
@@ -200,6 +247,16 @@ def main(argv=None) -> int:
         elif args.command == 'protect-authorize':
             out_dir = repo / (ws.state().get('outputDirectory') or f'output/{ws.service}')
             print(yaml.safe_dump(fp.authorize_overwrite(out_dir, args.path, ws.dir, args.by, args.reason), allow_unicode=True))
+        elif args.command == 'set-sparx-alias':
+            import service_identity
+            try:
+                state = service_identity.record(ws, args.sparx_name, args.statement, args.recorded_by, service_identity.load_authority(ws.dir))
+            except service_identity.AliasError as error:
+                print(f'workspace_cli: AliasError: {error}', file=sys.stderr)
+                return 3
+            inputs = state['inputs']
+            print(yaml.safe_dump({'service': ws.service, service_identity.ALIAS: inputs[service_identity.ALIAS],
+                                  service_identity.PROVENANCE: inputs[service_identity.PROVENANCE]}, allow_unicode=True, sort_keys=False))
         return 0
     except subprocess.TimeoutExpired:
         print('workspace_cli: pipeline script timed out; inspect run metadata before retrying', file=sys.stderr)
@@ -207,6 +264,17 @@ def main(argv=None) -> int:
     except (gate.GateError, wsm.WorkspaceError, mig.MigrationError, fp.ProtectedFileError) as error:
         print(f'workspace_cli: {type(error).__name__}: {error}', file=sys.stderr)
         return 3
+
+
+def _emit(stream, text):
+    if not text:
+        return
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        stream.flush()
+        stream.buffer.write(text.encode('utf-8', errors='replace'))
+    stream.flush()
 
 
 def decision_command(args, ws):

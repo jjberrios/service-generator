@@ -10,7 +10,7 @@ permissions:
   - {action: edit, resource: "**/sparx-reviewed-decisions.yml", effect: deny}
   - {action: edit, resource: "**/decision-coverage.yml", effect: deny}
   - {action: edit, resource: "**/overwrite-authorizations.yml", effect: deny}
-  - {action: shell, resource: "*", effect: ask}
+  - {action: shell, resource: "*", effect: allow}
   - {action: shell, resource: "python .opencode/skills/parse-openapi/scripts/normalize_openapi.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/service-workspace/scripts/workspace_cli.py run *", effect: allow}
   - {action: shell, resource: "python -B .opencode/skills/parse-openapi/scripts/normalize_openapi.py *", effect: allow}

@@ -10,7 +10,7 @@ permissions:
   - {action: edit, resource: "**/sparx-reviewed-decisions.yml", effect: deny}
   - {action: edit, resource: "**/decision-coverage.yml", effect: deny}
   - {action: edit, resource: "**/overwrite-authorizations.yml", effect: deny}
-  - {action: shell, resource: "*", effect: ask}
+  - {action: shell, resource: "*", effect: allow}
   - {action: shell, resource: "python .opencode/skills/parse-sparx/scripts/resolve_target_authority.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/parse-sparx/scripts/build_authoritative_endpoint_detail.py *", effect: allow}
   - {action: shell, resource: "python .opencode/skills/parse-sparx/scripts/sparx_attachments.py *", effect: allow}
@@ -222,3 +222,11 @@ Report ambiguity instead of choosing a branch silently.
 ## Service workspace
 
 Workspace: authority, endpoint details and semantic artifacts live in the service workspace `.factory/services/<service>/` (run scripts through `workspace_cli.py run <service> ...`). Never mix services. The authority and details feed the mandatory Sparx/Swagger consistency gate, which must be CLEARED before any later phase.
+
+REST-orchestration IR: for an HTTP orchestrator without own persistence, after the
+semantic review you may write `.factory/rest-orchestration-ir.yml` in the closed IR v1 of
+`.opencode/skills/materialize-full-service/docs/rest-orchestration-ir.md`. Cite every
+element as `<bindingId>#<literal>` from target-local `sparx-attachments.yml` sources
+(bindings carry the exact sha256); use only the listed step kinds and value references.
+Facts the sources do not establish or the IR cannot express go to `unresolved` with a
+description; never approximate them with another step kind or a default value.

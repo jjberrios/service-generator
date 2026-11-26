@@ -3,6 +3,8 @@
 Every SQL statement, column, path, payload field and placeholder comes from the explicit normalized IR (`batch.adapters`,
 all `assumed: true`); nothing is inferred here. Environment values are external properties (`PropertiesExterno`).
 """
+import re
+
 import batch_ports_flow as pf
 
 NUMERIC = {'Integer': 'entero', 'Long': 'largo', 'Boolean': 'logico'}
@@ -36,9 +38,13 @@ def conexion_bd_source(plan):
         '  }', '}', ''])
 
 
-def rest_cliente_source(plan):
+def uses_headers(batch):
+    return any(m.get('headers') for a in (batch or {}).get('adapters', ()) for m in a['methods'])
+
+
+def rest_cliente_source(plan, batch=None):
     package = plan['templateParameters']['BASE_PACKAGE']
-    return '\n'.join([
+    text = '\n'.join([
         f'package {package}.util;', '',
         'import org.apache.http.client.config.RequestConfig;', 'import org.apache.http.client.methods.CloseableHttpResponse;',
         'import org.apache.http.client.methods.HttpGet;', 'import org.apache.http.client.methods.HttpPatch;',
@@ -76,6 +82,22 @@ def rest_cliente_source(plan):
         '      if (estado >= 400) {',
         '        throw new IllegalStateException("Respuesta HTTP " + estado + " en " + metodo + " " + url);', '      }',
         '      return cuerpo == null || cuerpo.trim().isEmpty() ? null : cuerpo;', '    }', '  }', '}', ''])
+    return _with_headers(text) if uses_headers(batch) else text
+
+
+def _with_headers(text):
+    """Optional per-request headers (explicit in the IR): the 4-argument variants stay and delegate."""
+    text = text.replace('(String metodo, String url, String cuerpoJson, String tiempoMs) throws Exception {\n    HttpRequestBase peticion = crear(metodo, url, cuerpoJson, tiempoMs);',
+                        '(String metodo, String url, String cuerpoJson, String tiempoMs, java.util.Map<String, String> cabeceras) throws Exception {\n    HttpRequestBase peticion = crear(metodo, url, cuerpoJson, tiempoMs, cabeceras);')
+    text = text.replace('private HttpRequestBase crear(String metodo, String url, String cuerpoJson, String tiempoMs) throws Exception {',
+                        'private HttpRequestBase crear(String metodo, String url, String cuerpoJson, String tiempoMs, java.util.Map<String, String> cabeceras) throws Exception {')
+    text = text.replace('    peticion.setConfig(configuracion);\n',
+                        '    peticion.setConfig(configuracion);\n    if (cabeceras != null) {\n      for (java.util.Map.Entry<String, String> cabecera : cabeceras.entrySet()) {\n        peticion.setHeader(cabecera.getKey(), cabecera.getValue());\n      }\n    }\n')
+    delegates = ('  public int ejecutarEstado(String metodo, String url, String cuerpoJson, String tiempoMs) throws Exception {\n'
+                 '    return ejecutarEstado(metodo, url, cuerpoJson, tiempoMs, null);\n  }\n\n'
+                 '  public String ejecutar(String metodo, String url, String cuerpoJson, String tiempoMs) throws Exception {\n'
+                 '    return ejecutar(metodo, url, cuerpoJson, tiempoMs, null);\n  }\n\n')
+    return text.replace('  public int ejecutarEstado(', delegates + '  public int ejecutarEstado(', 1)
 
 
 def _dto_fields(batch):
@@ -170,24 +192,65 @@ def db_adapter_source(plan, batch, port, adapter):
     return '\n'.join(lines + ['}', ''])
 
 
+def _uses_now(am):
+    return (any('now' in q for q in am['query']) or any('now' in b for b in am['body'])
+            or any('now' in h for h in am.get('headers', [])))
+
+
+def _now_expr(spec):
+    return f'ahora({pf.literal(spec["format"])}, {int(spec.get("plusDays", 0))})'
+
+
+def _path_expr(am):
+    parts = [p for p in re.split(r'(\{[A-Za-z]+\})', am['path']) if p]
+    bound = {pp['token']: pp['from'] for pp in am.get('pathParams', [])}
+    return ' + '.join(_ref(bound[p]) if p in bound else pf.literal(p) for p in parts)
+
+
 def _rest_method(port, pm, am, dtos):
     sig = pf._sig(pm)
-    url = f'externalProperties.rest{port["id"]}Url + {pf.literal(am["path"])}'
+    url = f'externalProperties.rest{port["id"]}Url + {_path_expr(am)}'
     if am['query']:
         for n, q in enumerate(am['query']):
             sep = '?' if n == 0 else '&'
             if 'from' in q:
                 url += f' + {pf.literal(sep + q["name"] + "=")} + {_ref(q["from"])}'
+            elif 'now' in q:
+                url += f' + {pf.literal(sep + q["name"] + "=")} + java.net.URLEncoder.encode({_now_expr(q["now"])}, "UTF-8")'
             else:
                 url += f' + {pf.literal(sep + q["name"] + "=" + q["value"])}'
     lines = ['  @Override', f'  public {sig} {{', '    try {']
+    headers = am.get('headers', [])
+    extra = ''
+    if headers:
+        lines.append('      java.util.Map<String, String> cabeceras = new java.util.LinkedHashMap<>();')
+        for h in headers:
+            value = (pf.literal(h['value']) if 'value' in h else _now_expr(h['now']) if 'now' in h
+                     else 'externalProperties.restUserKey')
+            lines.append(f'      cabeceras.put({pf.literal(h["name"])}, {value});')
+        extra = ', cabeceras'
     if am['body']:
         lines.append('      java.util.Map<String, Object> cuerpo = new java.util.LinkedHashMap<>();')
-        lines += [f'      cuerpo.put({pf.literal(b["json"])}, {pf.literal(b["value"]) if "value" in b else _ref(b["from"])});' for b in am['body']]
+        for n, b in enumerate(am['body']):
+            if 'list' in b:
+                elem = pm_param_type(pm, b['list'])
+                lines += [f'      java.util.List<java.util.Map<String, Object>> lista{n} = new java.util.ArrayList<>();',
+                          f'      for ({elem} elemento{n} : {b["list"]}) {{',
+                          '        java.util.Map<String, Object> fila = new java.util.LinkedHashMap<>();']
+                lines += [f'        fila.put({pf.literal(sub["json"])}, elemento{n}.get{pf.upper(sub["from"].partition(".")[2])}());' for sub in b['items']]
+                lines += [f'        lista{n}.add(fila);', '      }', f'      cuerpo.put({pf.literal(b["json"])}, lista{n});']
+            elif 'differs' in b:
+                d = b['differs']
+                lines.append(f'      cuerpo.put({pf.literal(b["json"])}, java.util.Objects.equals({_ref(d["left"])}, {_ref(d["right"])}) '
+                             f'? {pf.literal(d["whenSame"])} : {pf.literal(d["whenDifferent"])});')
+            elif 'now' in b:
+                lines.append(f'      cuerpo.put({pf.literal(b["json"])}, {_now_expr(b["now"])});')
+            else:
+                lines.append(f'      cuerpo.put({pf.literal(b["json"])}, {pf.literal(b["value"]) if "value" in b else _ref(b["from"])});')
         lines.append('      String cuerpoJson = MAPPER.writeValueAsString(cuerpo);')
-        call = f'restCliente.ejecutar({pf.literal(am["httpMethod"])}, {url}, cuerpoJson, externalProperties.rest{port["id"]}TimeoutMs)'
+        call = f'restCliente.ejecutar({pf.literal(am["httpMethod"])}, {url}, cuerpoJson, externalProperties.rest{port["id"]}TimeoutMs{extra})'
     else:
-        call = f'restCliente.ejecutar({pf.literal(am["httpMethod"])}, {url}, null, externalProperties.rest{port["id"]}TimeoutMs)'
+        call = f'restCliente.ejecutar({pf.literal(am["httpMethod"])}, {url}, null, externalProperties.rest{port["id"]}TimeoutMs{extra})'
     ret = pm['returns']
     if ret == 'Boolean':
         ok = ' || '.join(f'estado == {s}' for s in am.get('okStatus', []))
@@ -201,14 +264,27 @@ def _rest_method(port, pm, am, dtos):
     else:
         lines.append(f'      String respuesta = {call};')
         lines += ['      if (respuesta == null) {', '        return null;', '      }']
-        if ret.startswith('List<'):
-            lines.append(f'      return MAPPER.readValue(respuesta, new TypeReference<java.util.List<{_elem(ret)}>>() {{}});')
+        source = 'respuesta'
+        if am.get('responsePath'):
+            pointer = '/' + am['responsePath'].replace('.', '/')
+            lines += [f'      JsonNode nodo = MAPPER.readTree(respuesta).at({pf.literal(pointer)});',
+                      '      if (nodo.isMissingNode() || nodo.isNull()) {', '        return null;', '      }']
+            if ret.startswith('List<'):
+                lines.append(f'      return MAPPER.convertValue(nodo, new TypeReference<java.util.List<{_elem(ret)}>>() {{}});')
+            else:
+                lines.append(f'      return MAPPER.treeToValue(nodo, {ret}.class);')
+        elif ret.startswith('List<'):
+            lines.append(f'      return MAPPER.readValue({source}, new TypeReference<java.util.List<{_elem(ret)}>>() {{}});')
         else:
-            lines.append(f'      return MAPPER.readValue(respuesta, {ret}.class);')
+            lines.append(f'      return MAPPER.readValue({source}, {ret}.class);')
     lines += ['    } catch (Exception e) {',
               f'      throw new IllegalStateException({pf.literal("Error REST en " + port["id"] + "." + pm["name"])}, e);',
               '    }', '  }']
     return lines
+
+
+def pm_param_type(pm, name):
+    return next(pf.jtype(p['type'][5:-1] if p['type'].startswith('List<') else p['type']) for p in pm['params'] if p['name'] == name)
 
 
 def rest_adapter_source(plan, batch, port, adapter):
@@ -219,6 +295,8 @@ def rest_adapter_source(plan, batch, port, adapter):
     lines = [f'package {package}.port;', '']
     if reads:
         lines.append('import com.fasterxml.jackson.core.type.TypeReference;')
+    if any(am.get('responsePath') for am in adapter['methods']):
+        lines.append('import com.fasterxml.jackson.databind.JsonNode;')
     lines += ['import com.fasterxml.jackson.databind.DeserializationFeature;', 'import com.fasterxml.jackson.databind.ObjectMapper;',
               'import org.springframework.beans.factory.annotation.Autowired;', 'import org.springframework.stereotype.Component;',
               f'import {package}.util.PropertiesExterno;', f'import {package}.util.RestClienteHttp;']
@@ -229,6 +307,10 @@ def rest_adapter_source(plan, batch, port, adapter):
               '  @Autowired', '  private RestClienteHttp restCliente;', '', '  @Autowired', '  private PropertiesExterno externalProperties;']
     for pm in port['methods']:
         lines += [''] + _rest_method(port, pm, named[pm['name']], dtos)
+    if any(_uses_now(am) for am in adapter['methods']):
+        lines += ['', '  private static String ahora(String formato, int dias) {', '    java.util.Calendar fecha = java.util.Calendar.getInstance();',
+                  '    fecha.add(java.util.Calendar.DAY_OF_MONTH, dias);',
+                  '    return new java.text.SimpleDateFormat(formato).format(fecha.getTime());', '  }']
     return '\n'.join(lines + ['}', ''])
 
 
@@ -290,7 +372,10 @@ def adapter_source(plan, batch, port):
 
 
 def _sample(ftype):
-    return {'String': '"x"', 'Integer': 'Integer.valueOf(1)', 'Long': 'Long.valueOf(1L)', 'Boolean': 'Boolean.TRUE'}.get(ftype, f'new {ftype}()')
+    if ftype.startswith('List<'):
+        return f'new java.util.ArrayList<{ftype[5:-1]}>()'
+    return {'String': '"x"', 'Integer': 'Integer.valueOf(1)', 'Long': 'Long.valueOf(1L)', 'Boolean': 'Boolean.TRUE',
+            'Double': 'Double.valueOf(1)'}.get(ftype, f'new {ftype}()')
 
 
 def _args(pm):
@@ -396,10 +481,12 @@ def adapter_test_source(plan, batch, port):
                       '    when(conexionBd.abrir()).thenThrow(new SQLException("fallo"));', f'    {call};', '  }']
         else:
             verb = pf.literal(am['httpMethod'])
+            prefix = am['path'].split('{')[0]
+            hdr = ', org.mockito.ArgumentMatchers.<java.util.Map<String, String>>any()' if am.get('headers') else ''
             body = 'anyString()' if am['body'] else 'any()'
             if ret == 'Boolean':
                 ok = am.get('okStatus', [])
-                est = f'eq({verb}), contains({pf.literal(am["path"])}), {body}, org.mockito.ArgumentMatchers.<String>any()'
+                est = f'eq({verb}), contains({pf.literal(prefix)}), {body}, org.mockito.ArgumentMatchers.<String>any(){hdr}'
                 lines += ['', '  @Test', f'  public void {mn}_exitoConEstado2xx() throws Exception {{',
                           f'    when(restCliente.ejecutarEstado({est})).thenReturn(200);', f'    assertEquals(Boolean.TRUE, {call});', '  }',
                           '', '  @Test', f'  public void {mn}_falloConEstado500() throws Exception {{',
@@ -413,20 +500,24 @@ def adapter_test_source(plan, batch, port):
                 continue
             if ret == 'void':
                 lines += ['', '  @Test', f'  public void {mn}_invocaElServicio() throws Exception {{', f'    {call};',
-                          f'    verify(restCliente).ejecutar(eq({verb}), contains({pf.literal(am["path"])}), {body}, org.mockito.ArgumentMatchers.<String>any());', '  }']
+                          f'    verify(restCliente).ejecutar(eq({verb}), contains({pf.literal(prefix)}), {body}, org.mockito.ArgumentMatchers.<String>any(){hdr});', '  }']
             else:
                 dto = _elem(ret)
-                payload = '"[{}]"' if ret.startswith('List<') else '"{}"'
+                payload = '[{}]' if ret.startswith('List<') else '{}'
+                for part in reversed((am.get('responsePath') or '').split('.')):
+                    if part:
+                        payload = '{"' + part + '":' + payload + '}'
+                payload = pf.literal(payload)
                 lines += ['', '  @Test', f'  public void {mn}_interpretaLaRespuesta() throws Exception {{',
-                          f'    when(restCliente.ejecutar(eq({verb}), contains({pf.literal(am["path"])}), {body}, org.mockito.ArgumentMatchers.<String>any())).thenReturn({payload});',
+                          f'    when(restCliente.ejecutar(eq({verb}), contains({pf.literal(prefix)}), {body}, org.mockito.ArgumentMatchers.<String>any(){hdr})).thenReturn({payload});',
                           f'    assertNotNull({call});']
                 if ret.startswith('List<'):
                     lines.append(f'    assertEquals(1, {call}.size());')
                 lines += ['  }', '', '  @Test', f'  public void {mn}_respuestaVaciaDevuelveNull() throws Exception {{',
-                          f'    when(restCliente.ejecutar(eq({verb}), contains({pf.literal(am["path"])}), {body}, org.mockito.ArgumentMatchers.<String>any())).thenReturn(null);',
+                          f'    when(restCliente.ejecutar(eq({verb}), contains({pf.literal(prefix)}), {body}, org.mockito.ArgumentMatchers.<String>any(){hdr})).thenReturn(null);',
                           f'    assertNull({call});', '  }']
             lines += ['', '  @Test(expected = IllegalStateException.class)',
                       f'  public void {mn}_traduceLosErrores() throws Exception {{',
-                      f'    when(restCliente.ejecutar(eq({verb}), contains({pf.literal(am["path"])}), {body}, org.mockito.ArgumentMatchers.<String>any())).thenThrow(new Exception("fallo"));',
+                      f'    when(restCliente.ejecutar(eq({verb}), contains({pf.literal(prefix)}), {body}, org.mockito.ArgumentMatchers.<String>any(){hdr})).thenThrow(new Exception("fallo"));',
                       f'    {call};', '  }']
     return '\n'.join(lines + ['}', ''])

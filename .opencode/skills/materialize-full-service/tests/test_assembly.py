@@ -102,14 +102,15 @@ class AssemblyTests(Base):
         self.assertNotIn('default', text.lower().split('@value')[1][:80] if '@value' in text.lower() else '')
         self.assertTrue(all(not re.search(r'(password|secret)\s*=\s*"[^"$]', (out / p).read_text(encoding='utf-8'), re.I) for p in ('pom.xml', 'Dockerfile', 'Jenkinsfile')))
 
-    def test_deployment_files_are_assembled_only_when_the_plan_authorizes_them(self):
+    def test_deployment_files_are_always_assembled_with_visible_placeholders(self):
         out, files = self.assembled('billing-service', deploy=False, assembly_values={'vault_name': None, 'builder_image': None, 'k8s_namespace': None})
-        self.assertFalse(files & DEPLOY_FILES)
-        for rel in DEPLOY_FILES:
-            self.assertFalse((out / rel).exists(), rel)
+        self.assertTrue(DEPLOY_FILES <= files)
+        for rel in DEPLOY_FILES | {'.mvn/wrapper/maven-wrapper.properties', 'mvnw', 'mvnw.cmd'}:
+            self.assertTrue((out / rel).is_file(), rel)
+        self.assertIn('<<REQUIRED:vault_name>>', (out / 'Jenkinsfile').read_text(encoding='utf-8'))
         report = yaml.safe_load((self.ws('billing-service') / 'materialization-report.yml').read_bytes())
-        self.assertEqual(report['assembly']['deploymentArtifacts'], 'not-authorized-by-plan')
-        self.assertTrue(all(r['reason'] for r in report['assembly']['notAssembled']))
+        self.assertEqual(report['assembly']['deploymentArtifacts'], 'assembled')
+        self.assertTrue({'builder_image', 'k8s_namespace', 'vault_name'} <= set(report['assembly']['pendingDeploymentParameters']))
 
     def test_application_properties_is_excluded_by_policy_and_never_touched(self):
         out = self.repo / 'output' / 'billing-service'
@@ -145,10 +146,6 @@ class ParameterStopTests(Base):
         self.assertEqual(error.kind, 'missing-parameter')
         self.assertEqual([m['parameter'] for m in error.details['missing']], ['application_log_level'])
         self.assertIn('src/main/resources/logback.xml', error.details['missing'][0]['neededBy'])
-
-    def test_a_missing_deployment_parameter_stops_when_deployment_is_authorized(self):
-        error = self.stop(assembly_values={'vault_name': None, 'container_port': None})
-        self.assertEqual(sorted(m['parameter'] for m in error.details['missing']), ['container_port', 'vault_name'])
 
     def test_a_missing_application_class_stops_instead_of_being_invented(self):
         def drop(plan):

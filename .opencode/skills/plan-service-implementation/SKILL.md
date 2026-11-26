@@ -162,3 +162,8 @@ resources and does not modify the service spec or archetype.
 ## REST orchestration variant
 
 `rest_client_plan.py` is selected by `variant: rest-client-v1` in `full-planning-input.yml` and reads a `rest-orchestration-v1` service-spec (no persistence planned). Dispatch is a small hook in `build_implementation_plan.py`; other profiles/variants are untouched.
+
+
+## Generic REST-orchestration IR (`rest-orchestration-ir`)
+
+`scripts/rest_orchestration_ir_plan.py <service> --archetype archetypes/claro-spring-ms/v1.0.1` (via `workspace_cli.py run <service> ...` or from the repository root; CLEARED gate required) plans services whose `service-spec.yml` has `pattern: rest-orchestration-ir` and a valid closed IR (`scripts/rest_orchestration_ir.py`, schema in `materialize-full-service/docs/rest-orchestration-ir.md`). The plan copies the IR, sets `plan.pattern: rest-orchestration-ir`, plans no persistence and no added Maven dependency, records technical choices (RestClient, default timeout, process-local cache, D-008 package derivation) and lists exactly the files the materializer generates. A spec that is not `functionalGenerationReady` (open IR `unresolved` items or a not strictly ready base spec) stops with its blockers; unsupported IR content stops with `IRError`. Selection is by spec/plan shape, never by service name; typed and other backends are unaffected.

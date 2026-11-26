@@ -275,6 +275,15 @@ def main(argv=None) -> int:
         service_name = (authority.get('target') or {}).get('name')
         if not service_name:
             raise ConsolidationError('sparx-target-authority has no target name')
+        state_file = ws / 'service-generation-state.yml'
+        state = (yaml.safe_load(state_file.read_bytes()) or {}) if state_file.is_file() else {}
+        if state.get('targetService'):
+            import service_identity
+            try:
+                service_identity.check_authority(state, state['targetService'], authority)
+            except service_identity.AliasError as error:
+                raise ConsolidationError(str(error)) from error
+            service_name = state['targetService']
         if detail.get('excludedInactiveOperations'):
             raise ConsolidationError('inactive operations exist; reconcile them explicitly before consolidation')
         catalog = error_catalog(openapi)

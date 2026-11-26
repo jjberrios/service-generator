@@ -182,3 +182,185 @@ omitted ids. The `sftp-transfer` and `credential-decrypt-soap` modules are prune
 ## Adapters (ports-flow, SH-D-024)
 
 `batch.adapters` (optional, ports-flow only) gives each port a concrete implementation: `db` methods declare `sql`, `bind` (`arg` or `arg.field`), `result` (none|scalar|single|list) and `columns`; `rest` methods declare `httpMethod` (GET|POST|PATCH), `path`, `query` and `body` items (`json` plus exactly one of `from` or literal `value`); `mail` methods declare `placeholders`. Every method is `assumed: true` with Sparx literal evidence and each adapter implements all methods of its port. Generated: `util/ConexionBd` (plain JDBC, external driver), `util/RestClienteHttp` (Apache HttpClient + Jackson), `<Port>Impl` adapters, JUnit4/Mockito tests for db and rest (not mail). Environment values (`bd.*`, `rest.<port>.url`, `rest.timeout.ms`, `mail.*`) are blank external properties listed in `required-properties.yml`; extra POM dependencies are justified additions (baseline never pruned). Assumptions are recorded in `assumptions-register.yml`; readiness stays partial and scheduling is external. No Maven, network or runtime verification.
+
+## Profile `batch-shell-jar-spring-xml-log4j-rest-soap-sftp-junit4` (archetype `claro-java-shell-payment`)
+
+Registered in `archetype_contract.CAPABILITIES` (`inputKind: batch`, `@@TOKEN@@`, same planner/materializer modules as
+the profile above, which is unchanged). Selected only by the archetype's own `generation.profile`; the archetype is never
+defaulted and keeps its human gate (`approved`/`generationEnabled` must be true; the backend never flips them).
+
+- **Feature modules** `rest-json-client`, `credential-decrypt-soap`, `sftp-transfer` are implemented for this profile only
+  (`batch_shell_contract.PAYMENT_FEATURES`; `features_of` does not depend on the archetype's `backendSupport` text for it).
+  A `defaultEnabled` module outside that set stops planning (`archetype feature modules not implemented by this backend`).
+- **Template-owned code**: the REST client (`client/<REST_CLIENT_CLASS>` + its test), SOAP proxy, SFTP module, `Constantes`,
+  `PropertiesExterno`, Spring XML and POM come from the archetype template through `batch-archetype-template` entries (no
+  Python-generated client, `mavenAdditions` is always `[]`, nothing is pruned). Parameters: `GROUP_ID ARTIFACT_ID
+  PROJECT_VERSION BASE_PACKAGE MAIN_CLASS SERVICE_INTERFACE PROPERTIES_FILE_BASENAME REST_CLIENT_CLASS` (explicit);
+  `BASE_PACKAGE_PATH SERVICE_FIELD` derived. Template classes are exempt from the unused-class check (always-on by archetype
+  decision); service-owned classes are not.
+- **Template-bound keys** `rest.connect.timeout.ms`, `rest.read.timeout.ms`, `ws.ebsConsultaClavesWS.*` (and fields such as
+  `propCodigoAplicacion`) are always required in `required-properties.yml`/`config/*.properties`; a service property cannot
+  redeclare them.
+- **Closed IR** (`batch.version: 1`), only three shapes:
+  1. `scope: structure-only` (same rules as above: `omittedBehavior`, `outcomes.generalFailure`, empty
+     properties/connections/steps, honest readiness). Renders the template + wiring + a service whose `run` logs the
+     configured failure outcome (`PENDIENTE`, never simulated success) + a JUnit4 test without runner.
+  2. no `scope` (full flow): the bounded SFTP IR above (`connect`, `disconnect`, `list-mtime`, `list-name`, `for-each`,
+     `download`, `upload`; connections `resolved-external` or `decrypted-soap`). `decrypted-soap` renders the payment proxy
+     contract: `desencriptar` throws `Exception`, a null/non-`WS_EXITO` result becomes `IllegalStateException` handled by the
+     general-failure outcome (no `WSException` exists in this archetype); the application code field is
+     `propCodigoAplicacion`.
+  Service tests follow the archetype convention (JUnit4 + programmatic Mockito `mock`/`spy`, reflection injection, no runner).
+  3. no `scope` + **flow dialect** (below): the same IR extended with REST calls, SOAP-decrypt authentication, dates, value files,
+     text-file generation, record loops, final steps and mail-as-REST. Detected by `batch_shell_flow.is_extended` (any
+     new step kind, `item` on a loop, or the top-level keys `variables`/`finalSteps`/`failureAssignments`); an IR that uses none of
+     them keeps the original SFTP walker byte-for-byte.
+- **Explicitly unsupported (stop, never invented)**: any step kind outside both lists, `ports-flow`, `variant`, mail other than
+  a `rest-call` with attachments, persistence, nested loops, free expressions, Java snippets.
+
+### Flow dialect (`batch_shell_flow.py` validates, `batch_shell_flow_java.py`/`batch_shell_flow_tests.py` render)
+
+Top-level additions (payment profile only; every item carries `evidence` grounded like any other step): `variables`,
+`finalSteps` (executed in Java `finally`, i.e. from every exit, early or normal), `failureAssignments`. `connections` may be empty
+when no SFTP step exists. Connections are still used from `connect` and closed in `finally`.
+
+```yaml
+variables:                       # hoisted run-scoped variables (Java locals named v_<name>)
+  - {name: msId, type: string, evidence: [..]}
+  - {name: userKey, type: string, secret: true, evidence: [..]}     # secret: only as a header value, never logged/written
+  - {name: correl, type: integer, initial: 1, evidence: [..]}        # integer/decimal require an explicit initial value
+  # types: string | integer | decimal (BigDecimal) | boolean | json | list (JSON array)
+failureAssignments:              # applied in the catch blocks before the final steps
+  - {target: estado, value: {literal: 1}, evidence: [..]}
+  - {target: obs, value: {failureDetail: true}, evidence: [..]}      # "Proceso detenido: <step id> - HTTP <status>|<ExceptionClass>"
+```
+
+Variables must be assigned before use (textual order, final steps see the main section; variables filled by
+`failureAssignments` count as assignable and stay `null` => empty text in records). Naming: `v_` variables, `f_/w_/a_` file handles,
+`it_` loop items; no collisions with generated locals.
+
+**Value forms** (exactly one key; used by every step operand): `{literal: text|int|bool}`, `{property: key}` (declared, non-secret),
+`{variable: name}`, `{field: {of: <loop item|json variable>, path: a.b, as: string|integer|decimal|boolean}}`,
+`{concat: [v, v, ...]}` (null => ""), `{leftpad: {value: v, width: 5, pad: '0'}}` (null => ""), `{now: yyyyMMdd|yyyy-MM-dd|yyyyMM|yyyyMMddHHmmssss}`
+(injectable `Clock`, `SimpleDateFormat`; `yyyyMMddHHmmssss` has four `s`, as in the reference).
+**Condition**: `{left: v, op: equals|not-equals|present, right: literal}`. Failure policy (`onFailure`): `fail-outcome` (general or SFTP
+outcome, final steps still run), `continue` (log `Paso <id> fallido (...)` and go on), `next-item` (only inside `for-each`).
+Final steps must declare `continue`.
+
+New steps (all also need `id`, `kind`, `evidence`; minimal examples):
+
+```yaml
+- {id: marca, kind: compute-date, op: now, format: yyyyMMddHHmmssss, target: msId}
+- {id: corte, kind: compute-date, op: cutoff, dayVariable: diaCorte, format: yyyy-MM-dd, whenDayMissing: today, target: fechaCorte}
+  # current year-month + day (padded to 2); non numeric / invalid-for-month / null day => today. format: yyyy-MM-dd | yyyyMMdd
+- {id: per, kind: compute-date, op: period, source: fechaCorte, previousMonthDays: [1, 2], target: periodo, dayTarget: dia}
+  # yyyyMM of source; day in previousMonthDays => previous month (January => December of the previous year); dayTarget = dd
+- {id: compacta, kind: compute-date, op: reformat, source: fechaCorte, format: yyyyMMdd, target: fechaCompacta}   # ISO date -> yyyyMMdd | yyyyMM
+- {id: ruta, kind: assign, target: rutaFinal, value: {concat: [{property: fin.ruta.destino}, {literal: /}, {variable: periodo}, {literal: /}, {variable: dia}]}}
+
+- id: auth                       # ms authentication through the template SOAP proxy (desencriptar)
+  kind: soap-decrypt
+  encryptedUser: fin.enc.user    # secret properties
+  encryptedPassword: fin.enc.clave
+  idTransaccion: {variable: msId}
+  outputs: {userApp: userApp, userKey: userKey}      # string variables declared secret: true; usable as headers (x-request-id / user_key)
+  onFailure: fail-outcome        # fail-outcome | continue
+
+- id: leer                       # single value from an SFTP file (remote dir + name, local dir + name: operators supply the trailing separator)
+  kind: read-value-file
+  connection: Source
+  remoteDirectory: fin.ruta.origen      # property key (above) or a string value form: {concat: [{property: fin.ruta.origen}, {literal: /}]}
+  filename: fin.archivo.fecha
+  localDirectory: fin.dir.local
+  target: diaCorte               # first line, trimmed
+  fallback: {none: true}         # literal: text | property: key | none: true  (used on ANY failure: no connection, download, unreadable, blank)
+
+- id: obtenerCuotas
+  kind: rest-call                # template client exchange(method, url, query, headers, body, connectMs, readMs); timeouts from rest.*.timeout.ms
+  method: GET                    # GET | POST (POST requires body, GET forbids it)
+  url: fin.cuotas.url            # non-secret external property, or a closed string value form, e.g.
+                                 # {concat: [{property: fin.agreement.url}, {literal: /}, {field: {of: cuota, path: agreementCodeId, as: string}}]}
+                                 # (properties stay declared non-secret external; variables must be assigned earlier; secrets only in headers)  headers: [{name: x-request-id, value: {variable: msId}}, {name: user_key, value: {variable: userKey}}]
+  query: [{name: fechaCorte, value: {variable: fechaCorte}}]          # null value => parameter omitted by the client
+  body:                          # JSON tree: object | array | attachments | any value form (leaf)
+    object:
+      - {name: cutoffDate, value: {variable: fechaCorte}}
+      - {name: billingControl, value: {array: [{object: [{name: processedQuotes, value: {variable: cant}}]}]}}
+  success: {status: [200], arraySizeGreaterThan: {path: data, value: 0}}   # status: 2xx list. Body-based checks/extract need exactly [200]
+  extract: [{path: data, as: list, target: cuotas}]                   # path a.b[0].c; as: list|json|string|integer|decimal|boolean
+  onFailure: fail-outcome        # fail-outcome | continue | next-item
+
+- id: cuotasLoop                 # loop over a list variable (json items); the SFTP-list loop keeps `list: <list step id>` without `item`
+  kind: for-each
+  list: cuotas
+  item: cuota
+  steps:
+    - id: esCliente
+      kind: if
+      condition: {left: {field: {of: cuota, path: isClient, as: string}}, op: equals, right: S}
+      then: [ ... ]              # optional else: [ ... ]
+
+- {id: abrirCab, kind: open-file, directory: fin.dir.local, filename: {literal: cabecera.txt}, separator: fin.separador, onFailure: fail-outcome}
+- id: registrar                  # one line per call: fields joined by the separator property, UTF-8, System.lineSeparator()
+  kind: write-record
+  file: abrirCab
+  fields: [{concat: [{literal: COB}, {leftpad: {value: {variable: correl}, width: 5, pad: '0'}}]}, {field: {of: cuota, path: importe, as: decimal}}]
+  after: [{increment: correl}, {add: {variable: total, value: {field: {of: cuota, path: importe, as: decimal}}}}]  # run after the write succeeded
+  onFailure: next-item           # a null decimal in `add` fails the step (never treated as zero)
+- {id: cerrarCab, kind: close-file, file: abrirCab}     # marks the file available (attachments only include available files)
+- id: subir
+  kind: put-file                 # SFTP upload of a local file; local path = new File(localDirectory, filename)
+  connection: Source
+  localDirectory: {property: fin.dir.local}
+  remoteDirectory: {variable: rutaFinal}               # any string value form
+  filename: {literal: cabecera.txt}
+  onFailure: continue            # fail-outcome | continue | next-item
+- id: resultado                  # open + one line + close + available, atomically; usable from finalSteps
+  kind: result-file
+  directory: fin.dir.local       # property key or a string value form
+  filename: {concat: [{literal: resultado-}, {now: yyyyMMdd}, {literal: .txt}]}
+  separator: fin.separador       # property key or a string value form, e.g. {variable: separador} (string variable assigned earlier via assign/extract); also applies to open-file/write-record
+  fields: [{variable: fechaCorte}, {variable: estado}, {variable: obs}]     # null => empty text
+  onFailure: continue
+- id: correo                     # mail ONLY as a REST call with attachments (no other mail mechanism)
+  kind: rest-call
+  method: POST
+  url: fin.correo.url
+  headers: [{name: x-request-id, value: {variable: msId}}]
+  body:
+    object:
+      - name: listaArchivosAdjuntos
+        value: {attachments: {files: [abrirCab, resultado], wrapper: archivoAdjunto, nameField: nombre, contentField: archivo}}
+  success: {status: [200]}
+  onFailure: continue
+```
+
+`attachments` renders `[{archivoAdjunto: {nombre: <file name>, archivo: <base64 bytes>}}, ...]` only for referenced files that are
+available (closed/written successfully) at call time. `if` takes `condition`, `then`, optional `else`; connect/disconnect stay at
+section level. `finalSteps` is a second ordered section run after the catch blocks: pending writers are closed and open
+connections are released first, so it must `connect` again before SFTP use; every final step is individually guarded
+(`continue`), so a failure never hides the outcome nor the remaining final steps. Old kinds (`connect`, `disconnect`, `list-*`,
+`download`, `upload`, SFTP `for-each`) keep their original shape; `connect` may add `onFailure: continue`, and any SFTP step on a
+connection that failed to open fails according to its policy.
+
+Template client limits that shape the IR (no client duplication): it only returns a body for HTTP 200 (other 2xx raise
+`HttpResponseException`, accepted when the status is listed in `success.status`, with no body) and requires every header to be non
+blank. Generated tests (JUnit4 + programmatic Mockito, no runner) mock the template REST client, SOAP proxy and SFTP manager,
+derive sample JSON from the IR (extract paths, loop item fields, condition literals), assert only unconditional top-level steps,
+exercise each `fail-outcome`/`continue` path, the date rules (`periodo`, `fechaCorte`), `rellenarIzquierda` and `registro`. Nothing
+is claimed executed by materialization; an ad-hoc javac+JUnit run against the real jars (SOAP client/SFTP manager stubbed) passed.
+- Planning/materialization commands are the generic ones: `python -B .opencode/skills/service-workspace/scripts/workspace_cli.py
+  run <service> ...` / `materialize <service>` with `archetype: archetypes/claro-java-shell-payment/v1.0.0` in
+  `full-planning-input.yml`. The gate, preflight, guard_write and manual-file protection are shared and unchanged.
+  Structure-only output is reported `structure-only-incomplete` and is blocked by the FULL preflight like the other profile.
+
+## ports-flow extensions (SH-D-028, sh-financing-conciliation)
+
+Backward-compatible additions to `ports-flow` (nothing changes for IRs that do not use them):
+
+- DTO field types: `Double` and `List<Dto>` (declared dto).
+- In-memory flow steps (closed, typed, evidence-bound): `group-by` (`source`, `key`, `group`, `itemsField`, `into`), `match` (`group` item var, `itemsField`, `other` list, `key`, `into`, `intoDto`, `map` of `{to, from: group|item|other.<field>}`) and `diff-filter` (`source`, `left`, `right`, `into`, `intoDto`, `map` from `item.<field>`; keeps items whose two fields differ). Types of mapped fields must match.
+- REST adapter methods: `headers` (`value` | `now: {format, plusDays}` | `userKey: true` -> secret external property `rest.user.key`), `pathParams` (`{token}` -> argument ref), `responsePath` (dotted JSON path to read the dto/list from an envelope), query `now`, body `now`, body `list` + `items` (array of objects from a list argument) and body `differs` (text chosen by comparing two refs). `RestClienteHttp` gains header overloads only when some method declares headers.
+- `omittedBehavior[].accepted: true`: every omitted item is an explicit, documented limitation accepted under delegation; the plan reports it and preflight/materializer treat the scope as complete (`limitations_accepted`). Without it the scope stays `ports-flow-incomplete` and blocks.
+- Test derivation: conditions/loops over transform results are dynamic (their branches are not path-verified); call-result conditions keep full path derivation.
+Not implemented (stays an omitted limitation): SOAP decrypt/auth, SOAP audit, scheduling.
