@@ -89,7 +89,15 @@ def load_plan(ws: 'wsm.Workspace', repo: Path) -> tuple[dict, bytes]:
     svc = plan.get('service') or {}
     if (plan.get('plan') or {}).get('mode') != 'full' or (plan.get('generation') or {}).get('functionalGenerationReady') is not True:
         raise MaterializationError('invalid-plan', 'the plan is not a ready full plan')
-    if svc.get('name') != ws.service or svc.get('outputDirectory') != f'output/{ws.service}':
+    output = svc.get('outputDirectory')
+    allowed_output = f'output/{ws.service}'
+    from generation_context import FEATURE_300864_OUTPUT, FEATURE_300864_SERVICE, resolve_context, SelectionError
+    if output == FEATURE_300864_OUTPUT or ws.service == FEATURE_300864_SERVICE:
+        try:
+            allowed_output = resolve_context(repo, service=ws.service).output.as_posix()
+        except SelectionError as error:
+            raise MaterializationError('invalid-plan', str(error)) from error
+    if svc.get('name') != ws.service or output != allowed_output:
         raise MaterializationError('invalid-plan', 'the plan belongs to another service or output directory')
     spec = ws.dir / 'service-spec.yml'
     expected = ((plan.get('inputs') or {}).get('serviceSpec') or {}).get('artifactSha256')

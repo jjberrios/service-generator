@@ -11,6 +11,12 @@ class SelectionError(ValueError):
     pass
 
 
+# Explicit migration target for the existing Feature 300864 copy. This is a
+# destination, never a second workspace/service identity or a generic alias.
+FEATURE_300864_SERVICE = 'sod-customerBillStatus'
+FEATURE_300864_OUTPUT = 'output/sod-customerbillstatus-Feature-300864@ce39ca969d3'
+
+
 def load_mapping(path):
     path = Path(path)
     if not path.exists():
@@ -46,12 +52,13 @@ class GenerationContext:
     service: str | None
     archetype: Path
     selection_sources: tuple
+    selected_output: str | None = None
 
     @property
     def output(self):
         if not self.service:
             raise SelectionError('missing-target-service')
-        return Path('output') / self.service
+        return Path(self.selected_output or f'output/{self.service}')
 
 
 def dig(value, *keys):
@@ -60,6 +67,26 @@ def dig(value, *keys):
             return None
         value = value.get(key)
     return value
+
+
+def resolve_feature_output(root, service, planning_output, plan_output):
+    """Allow only the existing copy of this service, explicitly named in planning."""
+    if FEATURE_300864_OUTPUT not in (planning_output, plan_output):
+        return None
+    if (service != FEATURE_300864_SERVICE or planning_output != FEATURE_300864_OUTPUT
+            or plan_output not in ('', FEATURE_300864_OUTPUT)):
+        raise SelectionError('output-selection-conflict')
+    root = Path(root).resolve()
+    destination = root / FEATURE_300864_OUTPUT
+    manifest = destination / '.generation-manifest.yml'
+    if (not destination.is_dir() or destination.resolve() != destination
+            or destination.is_symlink() or destination.parent.is_symlink()
+            or not manifest.is_file() or manifest.is_symlink()
+            or manifest.resolve() != manifest):
+        raise SelectionError('missing-or-unsafe-feature-output')
+    if load_mapping(manifest).get('service') != service:
+        raise SelectionError('feature-output-service-mismatch')
+    return FEATURE_300864_OUTPUT
 
 
 def resolve_context(root, *, workspace=None, service=None, explicit=None, environ=None):
@@ -108,13 +135,14 @@ def resolve_context(root, *, workspace=None, service=None, explicit=None, enviro
         raise SelectionError(f"missing-or-unsafe-archetype: {selected}")
     plan_out = (dig(plan, 'service', 'outputDirectory') or '').rstrip('/')
     cfg_out = (dig(cfg, 'target', 'output_directory') or '').rstrip('/')
+    selected_output = resolve_feature_output(root, target, cfg_out, plan_out)
     shell_profile = str(dig(load_mapping(actual / 'archetype.yml'), 'generation', 'profile') or '').startswith('batch-shell')
     for value in (plan_out, cfg_out):
-        if value and target and value != f'output/{target}':
+        if value and target and value not in (f'output/{target}', selected_output):
             safe = re.fullmatch(r'output/[A-Za-z][A-Za-z0-9_-]*', value)
             if not (shell_profile and safe):
                 raise SelectionError('output-selection-conflict')
-    return GenerationContext(root, ws.resolve(), target, selected, tuple(choices))
+    return GenerationContext(root, ws.resolve(), target, selected, tuple(choices), selected_output)
 
 
 def resolve_archetype(root, **kwargs):

@@ -6,6 +6,7 @@ all `assumed: true`); nothing is inferred here. Environment values are external 
 import re
 
 import batch_ports_flow as pf
+from batch_shell_contract import PAYMENT_PROFILE, uses_lock
 
 NUMERIC = {'Integer': 'entero', 'Long': 'largo', 'Boolean': 'logico'}
 
@@ -25,8 +26,31 @@ def _ref(text):
     return pf._operand(text)
 
 
-def conexion_bd_source(plan):
+def conexion_bd_source(plan, batch=None):
     package = plan['templateParameters']['BASE_PACKAGE']
+    if uses_lock(batch):
+        # PSH-D-011: a row lock only lives inside a transaction, so every db adapter of the run shares one connection
+        # (auto-commit off) that the service commits or rolls back and closes at the end of run().
+        return '\n'.join([
+            f'package {package}.util;', '',
+            'import java.sql.Connection;', 'import java.sql.DriverManager;', 'import java.sql.SQLException;', '',
+            'import org.springframework.beans.factory.annotation.Autowired;', 'import org.springframework.stereotype.Component;', '',
+            '@Component', 'public class ConexionBd {', '',
+            '  private final ThreadLocal<Connection> transaccion = new ThreadLocal<Connection>();', '',
+            '  @Autowired', '  private PropertiesExterno externalProperties;', '',
+            '  public Connection abrir() throws SQLException {',
+            '    Connection actual = transaccion.get();',
+            '    if (actual == null) {',
+            '      actual = DriverManager.getConnection(externalProperties.bdUrl, externalProperties.bdUser, externalProperties.bdPassword);',
+            '      actual.setAutoCommit(false);', '      transaccion.set(actual);', '    }', '    return actual;', '  }', '',
+            '  public void confirmar() {', '    Connection actual = transaccion.get();', '    if (actual != null) {', '      try {',
+            '        actual.commit();', '      } catch (SQLException e) {',
+            '        throw new IllegalStateException("No se pudo confirmar la transaccion", e);', '      }', '    }', '  }', '',
+            '  public void revertir() {', '    Connection actual = transaccion.get();', '    if (actual != null) {', '      try {',
+            '        actual.rollback();', '      } catch (SQLException e) {', '        // la transaccion se cierra igualmente en cerrar()', '      }', '    }', '  }', '',
+            '  public void cerrar() {', '    Connection actual = transaccion.get();', '    transaccion.remove();', '    if (actual != null) {',
+            '      try {', '        actual.close();', '      } catch (SQLException e) {', '        // sin accion: el cierre es de mejor esfuerzo', '      }',
+            '    }', '  }', '}', ''])
     return '\n'.join([
         f'package {package}.util;', '',
         'import java.sql.Connection;', 'import java.sql.DriverManager;', 'import java.sql.SQLException;', '',
@@ -38,11 +62,122 @@ def conexion_bd_source(plan):
         '  }', '}', ''])
 
 
+def json_embebido_source(plan):
+    """PSH-D-015: reads typed values from a JSON document embedded in a string (Jackson, already in the archetype POM).
+    Errors name only the JSON path, never the document content (it may hold mail bodies or other sensitive text)."""
+    package = plan['templateParameters']['BASE_PACKAGE']
+    return '\n'.join([
+        f'package {package}.util;', '',
+        'import com.fasterxml.jackson.databind.JsonNode;', 'import com.fasterxml.jackson.databind.ObjectMapper;',
+        'import java.io.IOException;', 'import java.util.ArrayList;', 'import java.util.List;', '',
+        'public final class JsonEmbebido {', '',
+        '  private static final ObjectMapper MAPPER = new ObjectMapper();', '',
+        '  private JsonEmbebido() {', '  }', '',
+        '  public static JsonNode leer(String texto) {',
+        '    if (texto == null || texto.trim().isEmpty()) {', '      throw new IllegalArgumentException("JSON embebido ausente");', '    }',
+        '    try {', '      JsonNode raiz = MAPPER.readTree(texto);',
+        '      if (raiz == null || !raiz.isObject()) {', '        throw new IllegalArgumentException("JSON embebido no es un objeto");', '      }',
+        '      return raiz;', '    } catch (IOException e) {', '      throw new IllegalArgumentException("JSON embebido invalido");', '    }', '  }', '',
+        '  private static JsonNode nodo(JsonNode raiz, String ruta, boolean obligatorio) {',
+        '    JsonNode valor = raiz.at("/" + ruta.replace(\'.\', \'/\'));',
+        '    if (valor.isMissingNode() || valor.isNull()) {',
+        '      if (obligatorio) {', '        throw new IllegalArgumentException("Campo JSON obligatorio ausente: " + ruta);', '      }',
+        '      return null;', '    }', '    return valor;', '  }', '',
+        '  public static String cadena(JsonNode raiz, String ruta, boolean obligatorio) {',
+        '    JsonNode valor = nodo(raiz, ruta, obligatorio);', '    if (valor == null) {', '      return null;', '    }',
+        '    if (!valor.isTextual()) {', '      throw new IllegalArgumentException("Campo JSON no es texto: " + ruta);', '    }',
+        '    return valor.asText();', '  }', '',
+        '  public static Integer entero(JsonNode raiz, String ruta, boolean obligatorio) {',
+        '    JsonNode valor = nodo(raiz, ruta, obligatorio);', '    if (valor == null) {', '      return null;', '    }',
+        '    if (!valor.isInt()) {', '      throw new IllegalArgumentException("Campo JSON no es entero: " + ruta);', '    }',
+        '    return Integer.valueOf(valor.intValue());', '  }', '',
+        '  public static Boolean logico(JsonNode raiz, String ruta, boolean obligatorio) {',
+        '    JsonNode valor = nodo(raiz, ruta, obligatorio);', '    if (valor == null) {', '      return null;', '    }',
+        '    if (!valor.isBoolean()) {', '      throw new IllegalArgumentException("Campo JSON no es booleano: " + ruta);', '    }',
+        '    return Boolean.valueOf(valor.booleanValue());', '  }', '',
+        '  public static List<Integer> listaEnteros(JsonNode raiz, String ruta, boolean obligatorio) {',
+        '    JsonNode valor = nodo(raiz, ruta, obligatorio);', '    if (valor == null) {', '      return null;', '    }',
+        '    if (!valor.isArray()) {', '      throw new IllegalArgumentException("Campo JSON no es lista: " + ruta);', '    }',
+        '    List<Integer> lista = new ArrayList<Integer>();',
+        '    for (JsonNode elemento : valor) {', '      if (!elemento.isInt()) {',
+        '        throw new IllegalArgumentException("Elemento JSON no es entero: " + ruta);', '      }',
+        '      lista.add(Integer.valueOf(elemento.intValue()));', '    }', '    return lista;', '  }', '}', ''])
+
+
+def json_embebido_test_source(plan):
+    package = plan['templateParameters']['BASE_PACKAGE']
+    doc = '{\\"maxAttempts\\":3,\\"nombre\\":\\"valor\\",\\"activo\\":true,\\"retrasos\\":[5,10],\\"mail\\":{\\"subject\\":\\"s\\"}}'
+    lines = [f'package {package}.util;', '', 'import static org.junit.Assert.assertEquals;', 'import static org.junit.Assert.assertNull;',
+             'import static org.junit.Assert.assertTrue;', '', 'import com.fasterxml.jackson.databind.JsonNode;', 'import org.junit.Test;', '',
+             'public class JsonEmbebidoTest {', '', f'  private static final String DOC = "{doc}";', '']
+
+    def test(name, body, expected=None):
+        head = f'  @Test(expected = {expected}.class)' if expected else '  @Test'
+        return [head, f'  public void {name}() {{'] + [f'    {b}' for b in body] + ['  }', '']
+    lines += test('leeValoresTipados', [
+        'JsonNode raiz = JsonEmbebido.leer(DOC);', 'assertEquals(Integer.valueOf(3), JsonEmbebido.entero(raiz, "maxAttempts", true));',
+        'assertEquals("valor", JsonEmbebido.cadena(raiz, "nombre", true));', 'assertEquals(Boolean.TRUE, JsonEmbebido.logico(raiz, "activo", true));',
+        'assertEquals(java.util.Arrays.asList(5, 10), JsonEmbebido.listaEnteros(raiz, "retrasos", true));',
+        'assertEquals("s", JsonEmbebido.cadena(raiz, "mail.subject", true));'])
+    lines += test('opcionalAusenteDevuelveNull', [
+        'JsonNode raiz = JsonEmbebido.leer(DOC);', 'assertNull(JsonEmbebido.cadena(raiz, "otro", false));',
+        'assertNull(JsonEmbebido.entero(raiz, "mail.otro", false));'])
+    lines += test('obligatorioAusenteFalla', ['JsonEmbebido.cadena(JsonEmbebido.leer(DOC), "otro", true);'], 'IllegalArgumentException')
+    lines += test('tipoIncorrectoFalla', ['JsonEmbebido.entero(JsonEmbebido.leer(DOC), "nombre", true);'], 'IllegalArgumentException')
+    lines += test('listaConElementoNoEnteroFalla', ['JsonEmbebido.listaEnteros(JsonEmbebido.leer("{\\"l\\":[1,\\"x\\"]}"), "l", true);'],
+                  'IllegalArgumentException')
+    lines += test('jsonInvalidoFalla', ['JsonEmbebido.leer("no es json");'], 'IllegalArgumentException')
+    lines += test('textoAusenteFalla', ['JsonEmbebido.leer(null);'], 'IllegalArgumentException')
+    lines += test('noObjetoFalla', ['JsonEmbebido.leer("[1,2]");'], 'IllegalArgumentException')
+    lines += test('elMensajeDeErrorNoExponeElContenido', [
+        'try {', '  JsonEmbebido.leer("{secreto");', '  org.junit.Assert.fail();', '} catch (IllegalArgumentException e) {',
+        '  assertTrue(!e.getMessage().contains("secreto"));', '}'])
+    return '\n'.join(lines + ['}', ''])
+
+
 def uses_headers(batch):
     return any(m.get('headers') for a in (batch or {}).get('adapters', ()) for m in a['methods'])
 
 
+def payment_rest_cliente_source(plan):
+    """Facade over the archetype REST client (PSH-D-013): no second HTTP stack. It keeps the contract the adapters rely on
+    (`ejecutar` -> body text, null on 404/empty; `ejecutarEstado` -> HTTP status) on top of `exchange(...)`, which only returns
+    a body for HTTP 200 and raises HttpResponseException(status) otherwise."""
+    values = plan['templateParameters']
+    package, client = values['BASE_PACKAGE'], values['REST_CLIENT_CLASS']
+    return '\n'.join([
+        f'package {package}.util;', '',
+        'import com.fasterxml.jackson.databind.JsonNode;', 'import com.fasterxml.jackson.databind.ObjectMapper;',
+        'import java.util.LinkedHashMap;', 'import java.util.Map;', 'import org.apache.http.client.HttpResponseException;',
+        'import org.springframework.beans.factory.annotation.Autowired;', 'import org.springframework.stereotype.Component;',
+        f'import {package}.client.{client};', '',
+        '@Component', 'public class RestClienteHttp {', '',
+        '  private static final ObjectMapper MAPPER = new ObjectMapper();', '',
+        '  @Autowired', f'  private {client} cliente;', '',
+        '  @Autowired', '  private PropertiesExterno externalProperties;', '',
+        '  public int ejecutarEstado(String metodo, String url, String cuerpoJson, String tiempoMs) throws Exception {',
+        '    return ejecutarEstado(metodo, url, cuerpoJson, tiempoMs, null);', '  }', '',
+        '  public String ejecutar(String metodo, String url, String cuerpoJson, String tiempoMs) throws Exception {',
+        '    return ejecutar(metodo, url, cuerpoJson, tiempoMs, null);', '  }', '',
+        '  public int ejecutarEstado(String metodo, String url, String cuerpoJson, String tiempoMs, Map<String, String> cabeceras) throws Exception {',
+        '    try {', '      intercambiar(metodo, url, cuerpoJson, tiempoMs, cabeceras);', '      return 200;',
+        '    } catch (HttpResponseException e) {', '      return e.getStatusCode();', '    }', '  }', '',
+        '  public String ejecutar(String metodo, String url, String cuerpoJson, String tiempoMs, Map<String, String> cabeceras) throws Exception {',
+        '    try {', '      JsonNode respuesta = intercambiar(metodo, url, cuerpoJson, tiempoMs, cabeceras);',
+        '      return respuesta == null || respuesta.isNull() ? null : respuesta.toString();',
+        '    } catch (HttpResponseException e) {',
+        '      if (e.getStatusCode() == 404 || (e.getStatusCode() >= 200 && e.getStatusCode() < 300)) {', '        return null;', '      }',
+        '      throw new IllegalStateException("Respuesta HTTP " + e.getStatusCode() + " en " + metodo + " " + url);', '    }', '  }', '',
+        '  private JsonNode intercambiar(String metodo, String url, String cuerpoJson, String tiempoMs, Map<String, String> cabeceras) throws Exception {',
+        '    JsonNode cuerpo = cuerpoJson != null ? MAPPER.readTree(cuerpoJson) : ("GET".equals(metodo) ? null : MAPPER.createObjectNode());',
+        '    return cliente.exchange(metodo, url, new LinkedHashMap<String, String>(),',
+        '        cabeceras == null ? new LinkedHashMap<String, String>() : cabeceras, cuerpo,',
+        '        Integer.parseInt(externalProperties.restConnectTimeoutMs.trim()), Integer.parseInt(tiempoMs.trim()));', '  }', '}', ''])
+
+
 def rest_cliente_source(plan, batch=None):
+    if (plan.get('plan') or {}).get('profile') == PAYMENT_PROFILE:
+        return payment_rest_cliente_source(plan)
     package = plan['templateParameters']['BASE_PACKAGE']
     text = '\n'.join([
         f'package {package}.util;', '',
@@ -116,7 +251,8 @@ def _db_method(batch, port, pm, am, needed):
     fields = _dto_fields(batch)
     head = [f'  private static final String {const} = {pf.literal(am["sql"])};', '',
             '  @Override', f'  public {sig} {{',
-            f'    try (Connection conexion = conexionBd.abrir(); PreparedStatement sentencia = conexion.prepareStatement({const})) {{']
+            (f'    try (PreparedStatement sentencia = conexionBd.abrir().prepareStatement({const})) {{' if uses_lock(batch) else
+             f'    try (Connection conexion = conexionBd.abrir(); PreparedStatement sentencia = conexion.prepareStatement({const})) {{')]
     if binds:
         head.append(binds.lstrip('\n'))
     result = am['result']
@@ -177,7 +313,8 @@ def db_adapter_source(plan, batch, port, adapter):
     for pm in port['methods']:
         methods += [''] + _db_method(batch, port, pm, named[pm['name']], needed)
     query = any(named[m['name']]['result'] != 'none' for m in port['methods'])
-    lines = [f'package {package}.port;', '', 'import java.sql.Connection;', 'import java.sql.PreparedStatement;']
+    lines = [f'package {package}.port;', '', 'import java.sql.PreparedStatement;'] if uses_lock(batch) else [
+        f'package {package}.port;', '', 'import java.sql.Connection;', 'import java.sql.PreparedStatement;']
     if query:
         lines.append('import java.sql.ResultSet;')
     lines += ['import java.sql.SQLException;', '', 'import org.springframework.beans.factory.annotation.Autowired;',
@@ -207,8 +344,9 @@ def _path_expr(am):
     return ' + '.join(_ref(bound[p]) if p in bound else pf.literal(p) for p in parts)
 
 
-def _rest_method(port, pm, am, dtos):
+def _rest_method(port, pm, am, dtos, timeout=None):
     sig = pf._sig(pm)
+    timeout = timeout or f'externalProperties.rest{port["id"]}TimeoutMs'
     url = f'externalProperties.rest{port["id"]}Url + {_path_expr(am)}'
     if am['query']:
         for n, q in enumerate(am['query']):
@@ -248,9 +386,9 @@ def _rest_method(port, pm, am, dtos):
             else:
                 lines.append(f'      cuerpo.put({pf.literal(b["json"])}, {pf.literal(b["value"]) if "value" in b else _ref(b["from"])});')
         lines.append('      String cuerpoJson = MAPPER.writeValueAsString(cuerpo);')
-        call = f'restCliente.ejecutar({pf.literal(am["httpMethod"])}, {url}, cuerpoJson, externalProperties.rest{port["id"]}TimeoutMs{extra})'
+        call = f'restCliente.ejecutar({pf.literal(am["httpMethod"])}, {url}, cuerpoJson, {timeout}{extra})'
     else:
-        call = f'restCliente.ejecutar({pf.literal(am["httpMethod"])}, {url}, null, externalProperties.rest{port["id"]}TimeoutMs{extra})'
+        call = f'restCliente.ejecutar({pf.literal(am["httpMethod"])}, {url}, null, {timeout}{extra})'
     ret = pm['returns']
     if ret == 'Boolean':
         ok = ' || '.join(f'estado == {s}' for s in am.get('okStatus', []))
@@ -305,8 +443,9 @@ def rest_adapter_source(plan, batch, port, adapter):
               '  private static final ObjectMapper MAPPER = new ObjectMapper()',
               '      .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);', '',
               '  @Autowired', '  private RestClienteHttp restCliente;', '', '  @Autowired', '  private PropertiesExterno externalProperties;']
+    timeout = 'externalProperties.restReadTimeoutMs' if (plan.get('plan') or {}).get('profile') == PAYMENT_PROFILE else None
     for pm in port['methods']:
-        lines += [''] + _rest_method(port, pm, named[pm['name']], dtos)
+        lines += [''] + _rest_method(port, pm, named[pm['name']], dtos, timeout)
     if any(_uses_now(am) for am in adapter['methods']):
         lines += ['', '  private static String ahora(String formato, int dias) {', '    java.util.Calendar fecha = java.util.Calendar.getInstance();',
                   '    fecha.add(java.util.Calendar.DAY_OF_MONTH, dias);',
@@ -409,17 +548,39 @@ def adapter_test_source(plan, batch, port):
                   'import static org.mockito.ArgumentMatchers.anyString;', 'import static org.mockito.ArgumentMatchers.contains;',
                   'import static org.mockito.ArgumentMatchers.eq;', 'import static org.mockito.Mockito.verify;',
                   'import static org.mockito.Mockito.when;', '']
-    lines += ['import org.junit.Before;', 'import org.junit.Test;', 'import org.junit.runner.RunWith;', 'import org.mockito.InjectMocks;',
-              'import org.mockito.Mock;']
-    if not db:
-        lines.append('import org.mockito.Spy;')
-    lines += ['import org.mockito.junit.MockitoJUnitRunner;']
+    payment = (plan.get('plan') or {}).get('profile') == PAYMENT_PROFILE
+    lines += ['import org.junit.Before;', 'import org.junit.Test;']
+    if payment:
+        # Archetype test convention (PSH-P-009): programmatic mocks, no runner, reflection injection.
+        lines += ['import static org.mockito.Mockito.mock;']
+    else:
+        lines += ['import org.junit.runner.RunWith;', 'import org.mockito.InjectMocks;', 'import org.mockito.Mock;']
+        if not db:
+            lines.append('import org.mockito.Spy;')
+        lines += ['import org.mockito.junit.MockitoJUnitRunner;']
     lines += [f'import {package}.dto.{n};' for n in pf._port_types(port, dtos)]
     lines.append(f'import {package}.util.' + ('ConexionBd;' if db else 'PropertiesExterno;'))
     if not db:
         lines.append(f'import {package}.util.RestClienteHttp;')
-    lines += ['', '@RunWith(MockitoJUnitRunner.Silent.class)', f'public class {name} {{', '']
-    if db:
+    lines += ['', f'public class {name} {{', ''] if payment else ['', '@RunWith(MockitoJUnitRunner.Silent.class)', f'public class {name} {{', '']
+    inject = ['  private static void inject(Object target, String name, Object value) throws Exception {',
+              '    java.lang.reflect.Field field = target.getClass().getDeclaredField(name);',
+              '    field.setAccessible(true);', '    field.set(target, value);', '  }', '']
+    if db and payment:
+        lines += ['  private ConexionBd conexionBd = mock(ConexionBd.class);', '  private Connection conexion = mock(Connection.class);',
+                  '  private PreparedStatement sentencia = mock(PreparedStatement.class);', '  private ResultSet filas = mock(ResultSet.class);',
+                  f'  private {port["id"]}Impl adaptador;', '', *inject, '  @Before',
+                  '  public void setUp() throws Exception {', f'    adaptador = new {port["id"]}Impl();',
+                  '    inject(adaptador, "conexionBd", conexionBd);', '    when(conexionBd.abrir()).thenReturn(conexion);',
+                  '    when(conexion.prepareStatement(anyString())).thenReturn(sentencia);',
+                  '    when(sentencia.executeQuery()).thenReturn(filas);', '  }']
+    elif payment:
+        lines += ['  private RestClienteHttp restCliente = mock(RestClienteHttp.class);',
+                  '  private PropertiesExterno externalProperties = new PropertiesExterno();', f'  private {port["id"]}Impl adaptador;', '',
+                  *inject, '  @Before', '  public void setUp() throws Exception {', f'    adaptador = new {port["id"]}Impl();',
+                  '    inject(adaptador, "restCliente", restCliente);', '    inject(adaptador, "externalProperties", externalProperties);',
+                  f'    externalProperties.rest{port["id"]}Url = "http://localhost";', '  }']
+    elif db:
         lines += ['  @Mock', '  private ConexionBd conexionBd;', '', '  @Mock', '  private Connection conexion;', '',
                   '  @Mock', '  private PreparedStatement sentencia;', '', '  @Mock', '  private ResultSet filas;', '',
                   '  @InjectMocks', f'  private {port["id"]}Impl adaptador;', '', '  @Before',

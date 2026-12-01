@@ -30,8 +30,11 @@ CAPABILITIES = {
                           'materializer': 'batch_shell_materializer', 'inputKind': 'batch',
                           'templateDialect': '@@TOKEN@@', 'scaffold': False,
                           'featureModules': ['rest-json-client', 'credential-decrypt-soap', 'sftp-transfer'],
-                          'limits': ['structure-only-or-bounded-sftp-ir-v1', 'rest-flow-steps-unsupported',
-                                     'soap-decryption-only-with-archetype-feature', 'no-persistence', 'no-mail']},
+                          'limits': ['structure-only-or-bounded-sftp-ir-v1', 'flow-dialect-rest-soap-sftp-files-v1',
+                                     'ports-flow-db-rest-mail-v1', 'rest-through-archetype-client-facade',
+                                     'jdbc-external-driver-run-scoped-lock-transaction', 'mail-smtp-javax-mail',
+                                     'soap-decryption-only-with-archetype-feature', 'scheduling-external',
+                                     'unresolved-required-placeholder-stops-planning', 'embedded-json-in-string-parse-json-v1']},
 }
 
 

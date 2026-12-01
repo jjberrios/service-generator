@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 
 import build_implementation_plan as base
-from batch_shell_contract import PROFILE, PROFILES, PAYMENT_PROFILE, STRUCTURE_ONLY, PORTS_FLOW, identifier, require, validate, features_of, adapter_kinds, maven_additions
+from batch_shell_contract import PROFILE, PROFILES, PAYMENT_PROFILE, STRUCTURE_ONLY, PORTS_FLOW, identifier, require, validate, features_of, adapter_kinds, maven_additions, uses_parse_json
 
 TOKEN = re.compile(r'@@([A-Z][A-Z0-9_]*)@@')
 
@@ -147,6 +147,9 @@ def build(repo, spec, cfg):
         if 'rest' in kinds:
             entries.append(entry(f"src/main/java/{package}/util/RestClienteHttp.java", 'batch-support'))
         adapted = {a['port'] for a in batch.get('adapters', ())}
+        if profile == PAYMENT_PROFILE and uses_parse_json(batch):
+            entries.append(entry(f"src/main/java/{package}/util/JsonEmbebido.java", 'batch-support'))
+            entries.append(entry(f"src/test/java/{package}/util/JsonEmbebidoTest.java", 'batch-adapter-test'))
         ports_kind = {p['id']: p['kind'] for p in batch['ports']}
         for pid in sorted(adapted):
             if ports_kind[pid] in ('db', 'rest'):
@@ -155,22 +158,29 @@ def build(repo, spec, cfg):
                            ('src/test/java', values['SERVICE_INTERFACE'] + 'ImplTest', 'batch-unit-test')):
         path = f'{root}/{package}/service/{name}.java'
         entries.append({'path': path, 'action': 'update' if (repo / target['output_directory'] / path).exists() else 'create', 'componentType': ct})
-    entries.append(entry(f"config/{values['PROPERTIES_FILE_BASENAME']}.properties", 'batch-config'))
+    config_path = f"config/{values['PROPERTIES_FILE_BASENAME']}.properties"
+    # An archetype that ships config/@@PROPERTIES_FILE_BASENAME@@.properties (PSH-D-009) owns that file through its template
+    # entry; the generator only appends the service keys at render time, so the path is planned exactly once.
+    if config_path not in {e['path'] for e in entries}:
+        entries.append(entry(config_path, 'batch-config'))
     require(len({e['path'] for e in entries}) == len(entries), 'planned path collision')
     return {'plan': {'version': 3, 'mode': 'full', 'profile': profile},
             'service': {'name': service, 'profile': 'batch-shell', 'basePackage': values['BASE_PACKAGE'], 'outputDirectory': target['output_directory']},
             'inputs': {'archetype': {'path': arch_path, 'fingerprint': base.archetype_fingerprint(arch_root)}},
             'templateParameters': values, 'batch': batch, 'technicalProfile': generation, 'usage': usage,
-            'mavenAdditions': (payment.maven_additions() if payment_sync else maven_additions(batch) if ports_flow else []),
+            'mavenAdditions': (payment.maven_additions() if payment_sync else maven_additions(batch, profile) if ports_flow else []),
             'readiness': ready, 'qualityGates': {'checkstyle': {'status': 'not-applicable', 'reason': 'not-present-in-reference'}},
             'files': {'generate': entries}, 'generation': {'functionalGenerationReady': not structure},
             'scope': scope,
             'limitations': ([('Ports-flow scope: the Sparx flow is orchestrated against generated ports; ' + ('adapters declared in batch.adapters are implemented from ASSUMPTIONS (SQL, columns, payloads, URLs deduced from Sparx names; see assumptions-register) and every port without adapter raises OperacionNoImplementadaException; scheduling is external. ' if batch.get('adapters') else 'concrete adapters (persistence, REST, mail) and scheduling are NOT implemented; adapters raise OperacionNoImplementadaException. ') if ports_flow else 'Structure-only scope: ') + 'the behavior listed in batch.omittedBehavior is NOT implemented or NOT specified by Sparx; run() never simulates concrete integrations as successful.'] if structure else []) + [('Closed payment-sync-v1 REST orchestration; delegated contract assumptions are explicit in the model and review. External REST compatibility remains unverified.' if payment_sync else 'Nested loops and unrecognized steps are unsupported; SOAP credential decryption only when the archetype feature credential-decrypt-soap is implemented.'),
                             'External properties/log4j and Lib/ artifacts must be supplied by the operator.',
                             'Maven, runtime, remote connections and coverage are not verified by materialization.']
-                           + (['Payment profile: the archetype REST client, SOAP decrypt proxy and SFTP module are shipped as templates; REST/file/date steps '
-                               'exist only as the closed flow dialect (anything else stops, never invented), mail only as a REST call with attachments, '
-                               'and compilation needs the external Lib/ client jar.']
+                           + ([('Payment profile: the archetype REST client, SOAP decrypt proxy and SFTP module are shipped as templates; REST/file/date steps '
+                                'exist only as the closed flow dialect (anything else stops, never invented), mail only as a REST call with attachments, '
+                                'and compilation needs the external Lib/ client jar.') if not ports_flow else
+                               ('Payment profile ports-flow (PSH-D-010..014): REST goes through the archetype REST client (generated facade), persistence is '
+                                'plain JDBC with an operator-supplied driver, mail is SMTP (javax.mail); SQL, paths and mail content are spec-owned and every '
+                                '<<REQUIRED:...>> value stops planning; scheduling is external; compilation needs the external Lib/ client jar.')]
                               if profile == PAYMENT_PROFILE else [])}
 
 

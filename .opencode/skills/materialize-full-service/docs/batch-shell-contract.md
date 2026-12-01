@@ -201,7 +201,7 @@ defaulted and keeps its human gate (`approved`/`generationEnabled` must be true;
 - **Template-bound keys** `rest.connect.timeout.ms`, `rest.read.timeout.ms`, `ws.ebsConsultaClavesWS.*` (and fields such as
   `propCodigoAplicacion`) are always required in `required-properties.yml`/`config/*.properties`; a service property cannot
   redeclare them.
-- **Closed IR** (`batch.version: 1`), only three shapes:
+- **Closed IR** (`batch.version: 1`), four shapes (the fourth, `ports-flow`, is described in its own section below):
   1. `scope: structure-only` (same rules as above: `omittedBehavior`, `outcomes.generalFailure`, empty
      properties/connections/steps, honest readiness). Renders the template + wiring + a service whose `run` logs the
      configured failure outcome (`PENDIENTE`, never simulated success) + a JUnit4 test without runner.
@@ -215,8 +215,9 @@ defaulted and keeps its human gate (`approved`/`generationEnabled` must be true;
      text-file generation, record loops, final steps and mail-as-REST. Detected by `batch_shell_flow.is_extended` (any
      new step kind, `item` on a loop, or the top-level keys `variables`/`finalSteps`/`failureAssignments`); an IR that uses none of
      them keeps the original SFTP walker byte-for-byte.
-- **Explicitly unsupported (stop, never invented)**: any step kind outside both lists, `ports-flow`, `variant`, mail other than
-  a `rest-call` with attachments, persistence, nested loops, free expressions, Java snippets.
+- **Explicitly unsupported (stop, never invented)**: any step kind outside both lists, `variant`, mail other than
+  a `rest-call` with attachments *in the flow dialect* (SMTP mail exists only through `ports-flow`, below), persistence outside
+  `ports-flow`, nested loops in the flow dialect, free expressions, Java snippets.
 
 ### Flow dialect (`batch_shell_flow.py` validates, `batch_shell_flow_java.py`/`batch_shell_flow_tests.py` render)
 
@@ -364,3 +365,78 @@ Backward-compatible additions to `ports-flow` (nothing changes for IRs that do n
 - `omittedBehavior[].accepted: true`: every omitted item is an explicit, documented limitation accepted under delegation; the plan reports it and preflight/materializer treat the scope as complete (`limitations_accepted`). Without it the scope stays `ports-flow-incomplete` and blocks.
 - Test derivation: conditions/loops over transform results are dynamic (their branches are not path-verified); call-result conditions keep full path derivation.
 Not implemented (stays an omitted limitation): SOAP decrypt/auth, SOAP audit, scheduling.
+
+## Payment profile `ports-flow` (PSH-D-010..014; archetype `claro-java-shell-payment`, sh_batch_invoiceUpdateError)
+
+The payment profile accepts `scope: ports-flow` **only with explicit `adapters`** (no adapter that merely raises
+`OperacionNoImplementadaException` is shipped for this archetype). The IR, validation, flow dialect (`call`, `for-each` up to depth 2,
+`if`, `guard`, `group-by`/`match`/`diff-filter`), DTOs, ports (`db|rest|mail`) and adapter shapes are the ones documented in
+"Scopes structure-only and ports-flow", "Nested loops, guards..." and "Adapters" above; only what differs for this profile is listed:
+
+- **REST (PSH-D-013)**: no second HTTP stack. `util/RestClienteHttp` is a generated facade over the archetype REST client
+  (`client/<REST_CLIENT_CLASS>.exchange(...)`): `ejecutar` returns the body text (null on 404/empty/2xx without body),
+  `ejecutarEstado` returns the HTTP status (the template client raises `HttpResponseException(status)` for every non-200, so
+  `201/204` are visible to `okStatus`/2xx checks). Timeouts come from the template keys `rest.connect.timeout.ms` /
+  `rest.read.timeout.ms` (no per-port `rest.<port>.timeout.ms`); only `rest.<port>.url` (non-secret) is added per REST port. A POST/PATCH without
+  `body` items sends `{}`. The POM is not changed for REST (jackson-databind/httpclient are baseline).
+- **Persistence (PSH-D-010/011)**: plain JDBC (`util/ConexionBd`, `DriverManager`, keys `bd.url`, `bd.user`, `bd.password` secret). The
+  driver is an external prerequisite (never invented, no dependency added). SQL, binds and column mapping are IR-owned (`assumed: true`,
+  Sparx-literal evidence, recorded in `assumptions-register.yml`). Optional `lock: true` on a `db` method (`result: single|list`, its own `sql`
+  must contain `FOR UPDATE`) switches `ConexionBd` to a **run-scoped transaction**: one thread-bound connection with auto-commit off shared by
+  every db adapter; the service calls `confirmar()` after the flow, `revertir()` in the general-failure catch and `cerrar()` in `finally`.
+  Per-item `skip-item`/`log` failures keep the transaction open (statement-level errors do not abort an Oracle transaction; other engines are
+  unverified); the lock is held until the end of the run. Without `lock` the original one-connection-per-call adapters are generated.
+- **Mail (PSH-D-012)**: `mail` port + adapter (subject/to/cc/bcc/bodyFormat/body come from the configuration DTO returned by a previous call;
+  `placeholders` replace `{token}` text). SMTP through `javax.mail:1.6.2`, the **only** POM addition of this profile (justified, appended after
+  the baseline dependencies, reported in `mavenAdditions`/`assumptions-register.yml`). Keys `mail.smtp.host/port/user`, `mail.smtp.password`
+  (secret), `mail.from` are external. No recipient/subject/body is ever invented by the backend.
+- **Placeholders (PSH-D-014)**: any string in the IR containing `<<REQUIRED...` (for example a SQL text, path or description still to be
+  supplied) stops planning with `unresolved <<REQUIRED:...>> placeholder at <path>`. `<<REQUIRED:key>>` values are only produced in
+  `config/<PROPERTIES_FILE_BASENAME>.properties` for environment keys.
+- **Config/deployment**: `config/<PROPERTIES_FILE_BASENAME>.properties` and `config/log4j.properties` are template-owned
+  (`batch-archetype-template`, planned once; PSH-D-009). The generator appends the service/adapter keys as `<<REQUIRED:key>>` lines. Every
+  `<<REQUIRED:name>>` under `config/` that is not a property key (today `LOG_DIR`) is reported as `pendingDeploymentParameters` in
+  `materialization-report.yml` and `required-properties.yml`.
+- **Tests (PSH-D-014)**: JUnit 4 + programmatic Mockito (`mock(...)`, reflection `inject`, no `@RunWith`/`@Mock`/`@InjectMocks`): derived
+  path tests of the flow, failure-policy tests, db and rest adapter tests (mail adapter is not unit-tested), lock mode asserts
+  `confirmar`/`revertir`/`cerrar`. The same derivation limits as ports-flow apply (at most 16 paths). PSH-D-016: an `any` condition is a disjunction (the first disjunct compatible with the scenario is exercised), `equals` negations are exclusions (else-if chains on one operand are satisfiable), `all` of different `equals` on one operand stays a contradiction, and above 16 paths the tests degrade to representative paths (condition polarities and calls covered) with a `// Nota:` comment instead of failing.
+- **Scheduling stays external**: declare it as an `omittedBehavior` item with `accepted: true`; readiness remains partial
+  (`scaffoldImplementationReady: true`, functional/strict `false`, `blockers` = omitted ids) and the result is reported complete by the
+  FULL preflight only when every omitted item is accepted.
+- **Embedded JSON configuration (PSH-D-015)**: closed flow step `parse-json` (see the section below) reads a `String` that holds a JSON
+  document into typed dto fields; helper `util/JsonEmbebido` + `JsonEmbebidoTest` are generated only when a step uses it, on the
+  baseline `jackson-databind` (no POM change).
+- **Not supported (stop)**: arbitrary JSON expressions or nested object/list-of-object targets, retry
+  schedulers/`RETRYDELAY` semantics (express them in the spec-owned SQL), transactions spanning REST calls, per-item commits, mail
+  attachments in `ports-flow`, SQL generation.
+
+### `parse-json` (PSH-D-015, payment profile only)
+
+```yaml
+- id: parseCfg
+  kind: parse-json
+  source: cfg.configValue          # String variable or <dtoVar>.<String field>
+  into: retryCfg                   # new variable, typed as intoDto
+  intoDto: RetryConfig             # declared dto; its fields may be String | Integer | Boolean | List<Integer>
+  fields:                          # at least one; each target field once
+    - {to: maxAttempts, json: maxAttempts, required: true}
+    - {to: delays, json: retryDelaysMinutesByAttempt, required: true}      # List<Integer>
+    - {to: subject, json: mail.subject, required: false}                  # dotted path; optional -> null
+  onFailure: abort                 # abort (outside for-each) | skip-item (inside for-each)
+  evidence: [ea#...]
+```
+
+`List<Integer>` is accepted as a dto field type only in this profile and cannot be bound to columns or REST/SQL arguments. Wrong type,
+missing required field, invalid or empty JSON fail the step (messages carry only the JSON path). Generated tests: `JsonEmbebidoTest`
+(typed reads, optional, required, wrong type, invalid, no content leak); the flow test stubs the source with a valid JSON built
+from the declared fields, and for an `abort` step whose source is a call result it adds failure tests (invalid JSON, missing required
+field -> general failure). Other profiles reject `parse-json`; conditions on its result are dynamic (branches not path-verified).
+
+Capability limits registered for the profile (`archetype_contract.CAPABILITIES`): `structure-only-or-bounded-sftp-ir-v1`,
+`flow-dialect-rest-soap-sftp-files-v1`, `ports-flow-db-rest-mail-v1`, `rest-through-archetype-client-facade`,
+`jdbc-external-driver-run-scoped-lock-transaction`, `mail-smtp-javax-mail`, `soap-decryption-only-with-archetype-feature`,
+`scheduling-external`, `unresolved-required-placeholder-stops-planning`, `embedded-json-in-string-parse-json-v1` (the former `rest-flow-steps-unsupported`, `no-persistence`,
+`no-mail` no longer apply). `stage_flow`/`capability_gap.py` only inspect the HTTP rest-orchestration endpoint detail and report
+`not-available` for batch services: batch gaps surface through `batch_shell_contract.validate` at the gate/planning stage.
+Tests: `tests/test_batch_shell_payment_ports.py` (profile gating, placeholders, lock, REST facade, mail dependency, test convention,
+guarded materialization) and `tests/test_batch_shell_payment.py`.

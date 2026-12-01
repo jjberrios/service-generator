@@ -6,7 +6,7 @@ or simulated. Tests are derived from the flow paths (conditions) and failure pol
 import itertools
 import json
 
-from batch_shell_contract import require
+from batch_shell_contract import require, uses_lock, uses_parse_json, PAYMENT_PROFILE
 
 MAX_PATHS = 16
 
@@ -24,6 +24,8 @@ def upper(name):
 
 
 TRANSFORMS = ('group-by', 'match', 'diff-filter')
+PARSE_JSON = 'parse-json'
+DYNAMIC_KINDS = TRANSFORMS + (PARSE_JSON,)
 _DYN = set()
 
 
@@ -35,7 +37,7 @@ def _dynamic_vars(steps):
     """Variables derived by in-memory transforms: their content depends on runtime data, not on one stub."""
     names = set()
     for step in steps:
-        if step['kind'] in TRANSFORMS:
+        if step['kind'] in DYNAMIC_KINDS:
             names.add(step['into'])
         for key in ('steps', 'then', 'else'):
             names |= _dynamic_vars(step.get(key) or [])
@@ -225,6 +227,30 @@ def _transform_java(step, env, level, emit, used_dtos):
         emit(level, line)
 
 
+def _parse_json_java(step, env, level, emit, used_dtos):
+    """PSH-D-015: embedded JSON document -> typed dto fields through the generated util/JsonEmbebido helper."""
+    sid, into, target = step['id'], step['into'], step['intoDto']
+    used_dtos.add(target)
+    env[into] = target
+    node = f'n_{sid}'
+    emit(level, f'{target} {into} = new {target}();')
+    emit(level, 'try {')
+    head, _, field = step['source'].partition('.')
+    source = f'{head} == null ? null : {_operand(step["source"])}' if field else head
+    emit(level + 1, f'com.fasterxml.jackson.databind.JsonNode {node} = JsonEmbebido.leer({source});')
+    for entry in step['fields']:
+        method = {'String': 'cadena', 'Integer': 'entero', 'Boolean': 'logico', 'List<Integer>': 'listaEnteros'}[_FIELD_TYPES[(target, entry['to'])]]
+        emit(level + 1, f'{into}.set{upper(entry["to"])}(JsonEmbebido.{method}({node}, {literal(entry["json"])}, '
+                        f'{"true" if entry["required"] else "false"}));')
+    emit(level, '} catch (RuntimeException e) {')
+    if step['onFailure'] == 'abort':
+        emit(level + 1, 'throw e;')
+    else:
+        emit(level + 1, f'logger.error(msjTrx + {literal("Se omite el elemento: JSON embebido invalido en el paso " + sid)} + " " + e.getMessage());')
+        emit(level + 1, 'continue;')
+    emit(level, '}')
+
+
 def _mapped(ref, sources):
     alias, _, field = ref.partition('.')
     return f'{sources[alias]}.get{upper(field)}()'
@@ -235,6 +261,7 @@ def _field_list_type(step, env, group):
 
 
 _GROUP_ITEMS = {}
+_FIELD_TYPES = {}
 
 
 def service_source(plan, batch):
@@ -246,8 +273,10 @@ def service_source(plan, batch):
     ko_code, ko_msg = (f'externalProperties.{outcome["generalFailure"]}{p}' for p in ('Codigo', 'Mensaje'))
     methods = _calls(batch)
     _GROUP_ITEMS.clear()
+    _FIELD_TYPES.clear()
+    _FIELD_TYPES.update({(d['name'], f['name']): f['type'] for d in batch['dtos'] for f in d['fields']})
     _GROUP_ITEMS.update({(d['name'], f['name']): f['type'][5:-1] for d in batch['dtos'] for f in d['fields']
-                         if f['type'].startswith('List<')})
+                         if f['type'].startswith('List<') and f['type'] != 'List<Integer>'})
     body, used_ports, used_dtos = [], set(), set()
 
     def emit(level, line):
@@ -283,6 +312,8 @@ def service_source(plan, batch):
                     emit(level, (f'{jtype(method["returns"])} {result} = ' if result else '') + call + ';')
             elif kind in TRANSFORMS:
                 _transform_java(step, env, level, emit, used_dtos)
+            elif kind == PARSE_JSON:
+                _parse_json_java(step, env, level, emit, used_dtos)
             elif kind == 'for-each':
                 item_type = env[step['list']][5:-1]
                 used_dtos.add(item_type)
@@ -307,14 +338,21 @@ def service_source(plan, batch):
                 emit(level, '}')
 
     walk(batch['flow'], {}, 3, False)
+    lock = uses_lock(batch)
     lines = [f'package {package}.service;', '', 'import java.text.MessageFormat;', 'import org.apache.log4j.Logger;',
              'import org.springframework.beans.factory.annotation.Autowired;', 'import org.springframework.stereotype.Service;',
              f'import {package}.util.Constantes;', f'import {package}.util.PropertiesExterno;']
+    if lock:
+        lines.append(f'import {package}.util.ConexionBd;')
+    if uses_parse_json(batch):
+        lines.append(f'import {package}.util.JsonEmbebido;')
     lines += [f'import {package}.dto.{n};' for n in sorted(used_dtos)]
     lines += [f'import {package}.port.{n};' for n in sorted(used_ports)]
     lines += ['', '@Service', f'public class {impl} implements {interface} {{',
               f'  private static final Logger logger = Logger.getLogger({impl}.class);', '  @Autowired',
               '  private PropertiesExterno externalProperties;']
+    if lock:
+        lines += ['  @Autowired', '  private ConexionBd conexionBd;']
     for port in sorted(used_ports):
         lines += ['  @Autowired', f'  private {port} {lower(port)};']
     lines += ['', '  @Override', '  public void run(String messageTransaction, String idTransaccion) {',
@@ -322,8 +360,11 @@ def service_source(plan, batch):
               '    String msjTrx = messageTransaction + "[" + nomMetodoActual + "] ";',
               '    long tiempoInicio = System.currentTimeMillis();',
               '    logger.info(MessageFormat.format(Constantes.INICIO_METODO, msjTrx, nomMetodoActual));',
-              '    try {', *body, f'      logger.info(msjTrx + {ok_code} + " " + {ok_msg});',
-              '    } catch (Exception e) {', f'      logger.error(msjTrx + {ko_code} + " " + {ko_msg}, e);', '    } finally {',
+              '    try {', *body, *(['      conexionBd.confirmar();'] if lock else []),
+              f'      logger.info(msjTrx + {ok_code} + " " + {ok_msg});',
+              '    } catch (Exception e) {', *(['      conexionBd.revertir();'] if lock else []),
+              f'      logger.error(msjTrx + {ko_code} + " " + {ko_msg}, e);', '    } finally {',
+              *(['      conexionBd.cerrar();'] if lock else []),
               '      logger.info(MessageFormat.format(Constantes.TIPO_TOTAL_PROCESO, msjTrx, System.currentTimeMillis() - tiempoInicio));',
               '      logger.info(MessageFormat.format(Constantes.FIN_METODO, msjTrx, nomMetodoActual));', '    }', '  }', '}', '']
     return '\n'.join(lines)
@@ -333,7 +374,7 @@ def service_source(plan, batch):
 
 def _opts(step):
     kind = step['kind']
-    if kind in TRANSFORMS or _is_dyn(step):
+    if kind in DYNAMIC_KINDS or _is_dyn(step):
         return [({}, False)]
     if kind == 'for-each':
         return [(a, False) for a, _ in _scen(step['steps'])]
@@ -359,6 +400,7 @@ def _scen(steps):
                 continue
             following += [({**acc, **a}, t) for a, t in options]
         result = following
+        require(len(result) <= 20000, 'too many flow paths to derive tests')
     return result
 
 
@@ -366,9 +408,29 @@ def _paths(steps):
     return [a for a, _ in _scen(steps)]
 
 
+def _representative(batch, paths):
+    """Feasible paths only, then a greedy cover of (condition, polarity) pairs and reached calls."""
+    steps = batch['flow']
+    covered, chosen, feasible = set(), [], []
+    for polarity in paths:
+        try:
+            _constraints(batch, polarity)
+        except ValueError:
+            continue
+        feasible.append(polarity)
+        items = {(k, v) for k, v in polarity.items()} | {('call', s['id']) for s, _ in _reached(steps, polarity)}
+        if items - covered:
+            covered |= items
+            chosen.append(polarity)
+    return chosen or feasible[:1] or paths[:1]
+
+
 def _walk_reached(steps, polarity, acc, trail):
     for step in steps:
         kind = step['kind']
+        if kind == PARSE_JSON:
+            acc.setdefault('parses', []).append(step)
+            continue
         if kind in TRANSFORMS or _is_dyn(step):
             continue
         if kind == 'call':
@@ -400,6 +462,35 @@ def _ifs(steps, polarity):
     return acc['conds']
 
 
+def _parses(steps, polarity):
+    """parse-json steps reached under `polarity`."""
+    acc = {'calls': [], 'conds': []}
+    _walk_reached(steps, polarity, acc, ())
+    return acc.get('parses', [])
+
+
+def _all_parses(steps):
+    for step in steps:
+        if step['kind'] == PARSE_JSON:
+            yield step
+        for key in ('steps', 'then', 'else'):
+            yield from _all_parses(step.get(key) or [])
+
+
+def _json_sample(step):
+    """Valid embedded JSON document for the fields of a parse-json step (typed samples, nested dotted paths)."""
+    doc = {}
+    for entry in step['fields']:
+        ftype = _FIELD_TYPES[(step['intoDto'], entry['to'])]
+        value = {'String': 'valor', 'Integer': 3, 'Boolean': True, 'List<Integer>': [1, 2]}[ftype]
+        node = doc
+        *parents, last = entry['json'].split('.')
+        for part in parents:
+            node = node.setdefault(part, {})
+        node[last] = value
+    return json.dumps(doc, ensure_ascii=True, sort_keys=True)
+
+
 def _other(right):
     if isinstance(right, int):
         return -1 if right != -1 else -2
@@ -408,9 +499,11 @@ def _other(right):
 
 def _constraints(batch, polarity):
     found = {}
+    excluded = {}
 
     def put(key, value):
         require(found.setdefault(key, value) == value, 'ambiguous scenario: contradictory conditions on one operand')
+        require(value not in excluded.get(key, ()), 'ambiguous scenario: contradictory conditions on one operand')
 
     def apply(cond, wanted):
         op = cond['op']
@@ -423,9 +516,15 @@ def _constraints(batch, polarity):
         elif op == 'nonempty':
             put((cond['left'], ''), 'nonempty' if wanted else 'empty')
         elif op == 'equals':
-            put(tuple(cond['left'].partition('.')[::2]), cond['right'] if wanted else _other(cond['right']))
+            key = tuple(cond['left'].partition('.')[::2])
+            if wanted:
+                put(key, cond['right'])
+            else:
+                require(found.get(key) != cond['right'], 'ambiguous scenario: contradictory conditions on one operand')
+                excluded.setdefault(key, set()).add(cond['right'])
         else:
             put(tuple(cond['left'].partition('.')[::2]), bool(wanted))
+    deferred = []
     for step in _ifs(batch['flow'], polarity):
         group, mode = _group(step)
         wanted = polarity[step['id']]
@@ -435,10 +534,33 @@ def _constraints(batch, polarity):
             for n, cond in enumerate(group):
                 apply(cond, True if wanted else n != 0)
         elif wanted:
-            apply(group[0], True)
+            deferred.append(group)
         else:
             for cond in group:
                 apply(cond, False)
+    for group in deferred:
+        # `any` (OR): satisfy the first disjunct compatible with the other constraints of the scenario.
+        error = None
+        for cond in group:
+            snapshot = dict(found), {k: set(v) for k, v in excluded.items()}
+            try:
+                apply(cond, True)
+                error = None
+                break
+            except ValueError as exc:
+                error = exc
+                found.clear()
+                found.update(snapshot[0])
+                excluded.clear()
+                excluded.update(snapshot[1])
+        if error is not None:
+            raise error
+    for key, values in excluded.items():
+        if key not in found:
+            value = _other(next(iter(sorted(values, key=str))))
+            while value in values:
+                value = value - 1 if isinstance(value, int) else value + '_'
+            found[key] = value
     return found
 
 
@@ -491,6 +613,8 @@ def test_source(plan, batch):
                 collect(s.get('else') or [], env)
     producers = {}
     collect(batch['flow'], producers)
+    _FIELD_TYPES.clear()
+    _FIELD_TYPES.update({(d['name'], f['name']): f['type'] for d in batch['dtos'] for f in d['fields']})
     item_source = {}
 
     def items(steps):
@@ -506,31 +630,60 @@ def test_source(plan, batch):
     _DYN.clear()
     _DYN.update(_dynamic_vars(batch['flow']))
     paths = _paths(batch['flow'])
-    require(len(paths) <= MAX_PATHS, 'too many flow paths to derive tests')
+    path_note = None
+    if len(paths) > MAX_PATHS:
+        total = len(paths)
+        paths = _representative(batch, paths)
+        require(len(paths) <= MAX_PATHS * 4, 'too many flow paths to derive tests')
+        path_note = (f'Nota: {total} rutas posibles; se derivan {len(paths)} rutas representativas '
+                     f'(cada condicion en ambas polaridades y cada llamada alcanzada al menos una vez).')
     ports = sorted({s['port'] for s in calls})
     imports = sorted({m['returns'][5:-1] if m['returns'].startswith('List<') else m['returns'] for m in methods.values()
                       if (m['returns'][5:-1] if m['returns'].startswith('List<') else m['returns']) in dto_fields})
+    payment = (plan.get('plan') or {}).get('profile') == PAYMENT_PROFILE
+    lock = uses_lock(batch)
     lines = [f'package {package}.service;', '', 'import org.junit.After;', 'import org.junit.Assert;', 'import org.junit.Before;',
-             'import org.junit.Test;', 'import org.junit.runner.RunWith;', 'import org.mockito.ArgumentCaptor;',
-             'import org.mockito.InjectMocks;', 'import org.mockito.Mock;', 'import org.mockito.Spy;',
-             'import org.mockito.junit.MockitoJUnitRunner;', 'import org.apache.log4j.Appender;', 'import org.apache.log4j.Logger;',
+             'import org.junit.Test;', *([] if payment else ['import org.junit.runner.RunWith;']), 'import org.mockito.ArgumentCaptor;',
+             *([] if payment else ['import org.mockito.InjectMocks;', 'import org.mockito.Mock;', 'import org.mockito.Spy;',
+                                   'import org.mockito.junit.MockitoJUnitRunner;']),
+             'import org.apache.log4j.Appender;', 'import org.apache.log4j.Logger;',
              'import org.apache.log4j.spi.LoggingEvent;',
-             *['import static org.mockito.Mockito.' + n + ';' for n in ('atLeastOnce', 'doReturn', 'doThrow', 'times', 'verify')],
-             f'import {package}.util.PropertiesExterno;']
+             *['import static org.mockito.Mockito.' + n + ';' for n in ('atLeastOnce', 'doReturn', 'doThrow', 'times', 'verify')
+               + (('mock',) if payment else ())],
+             f'import {package}.util.PropertiesExterno;'] + ([f'import {package}.util.ConexionBd;'] if lock else [])
     used_dtos = set(imports)
     for s in calls:
         for a in methods[(s['port'], s['method'])]['params']:
             base = a['type'][5:-1] if a['type'].startswith('List<') else a['type']
             if base in dto_fields:
                 used_dtos.add(base)
-    lines = lines[:-1] + [f'import {package}.dto.{n};' for n in sorted(used_dtos)] + \
-        [f'import {package}.port.{n};' for n in ports] + [lines[-1]]
-    lines += ['', '@RunWith(MockitoJUnitRunner.Silent.class)', f'public class {impl}Test {{',
-              '  @Spy', '  private PropertiesExterno externalProperties = new PropertiesExterno();']
-    for p in ports:
-        lines += ['  @Mock', f'  private {p} {lower(p)};']
-    lines += ['  @Spy', '  @InjectMocks', f'  private {impl} service = new {impl}();', '  @Mock', '  private Appender appender;', '',
-              '  @Before', '  public void setUp() {']
+    tail = 2 if lock else 1
+    lines = lines[:-tail] + [f'import {package}.dto.{n};' for n in sorted(used_dtos)] + \
+        [f'import {package}.port.{n};' for n in ports] + lines[-tail:]
+    if payment:
+        # Archetype test convention (PSH-P-009): programmatic mocks, no runner, reflection injection.
+        lines += ['', f'public class {impl}Test {{', '  private PropertiesExterno externalProperties = new PropertiesExterno();']
+        lines += [f'  private {p} {lower(p)} = mock({p}.class);' for p in ports]
+        if lock:
+            lines.append('  private ConexionBd conexionBd = mock(ConexionBd.class);')
+        lines += [f'  private {impl} service;', '  private Appender appender = mock(Appender.class);', '',
+                  '  private static void inject(Object target, String name, Object value) throws Exception {',
+                  '    java.lang.reflect.Field field = target.getClass().getDeclaredField(name);',
+                  '    field.setAccessible(true);', '    field.set(target, value);', '  }', '',
+                  '  @Before', '  public void setUp() throws Exception {', f'    service = new {impl}();',
+                  '    inject(service, "externalProperties", externalProperties);']
+        lines += [f'    inject(service, "{lower(p)}", {lower(p)});' for p in ports]
+        if lock:
+            lines.append('    inject(service, "conexionBd", conexionBd);')
+    else:
+        lines += ['', '@RunWith(MockitoJUnitRunner.Silent.class)', f'public class {impl}Test {{',
+                  '  @Spy', '  private PropertiesExterno externalProperties = new PropertiesExterno();']
+        for p in ports:
+            lines += ['  @Mock', f'  private {p} {lower(p)};']
+        if lock:
+            lines += ['  @Mock', '  private ConexionBd conexionBd;']
+        lines += ['  @Spy', '  @InjectMocks', f'  private {impl} service = new {impl}();', '  @Mock', '  private Appender appender;', '',
+                  '  @Before', '  public void setUp() {']
     for group in ('idf0', 'idf1', 'idt1', 'idt2', 'idt3'):
         lines += [f'    externalProperties.{group}Codigo = "{group}_code";', f'    externalProperties.{group}Mensaje = "{group}_message";']
     lines += [f'    Logger.getLogger({impl}.class).addAppender(appender);', '  }', '', '  @After', '  public void tearDown() {',
@@ -549,6 +702,8 @@ def test_source(plan, batch):
 
     def prepare(index, polarity):
         constraints = _constraints(batch, polarity)
+        for parse in _all_parses(batch['flow']):
+            constraints.setdefault(tuple(parse['source'].partition('.')[::2]), _json_sample(parse))
         out = [f'  private void preparar{index}() {{']
         for s in calls:
             if 'result' not in s:
@@ -592,6 +747,8 @@ def test_source(plan, batch):
         return '_'.join(f'{k}{"Si" if v else "No"}' for k, v in polarity.items()) or 'unico'
 
     trace = []
+    if path_note:
+        lines += [f'  // {path_note}', '']
     for index, polarity in enumerate(paths, 1):
         lines += prepare(index, polarity)
         reached = _reached(batch['flow'], polarity)
@@ -600,7 +757,10 @@ def test_source(plan, batch):
         lines += ['  @Test', f'  public void {name}() {{', f'    preparar{index}();', '    service.run("[idTx=test]", "test");']
         for s, _ in reached:
             lines.append(f'    verify({stub(s).replace(").", ", atLeastOnce()).", 1)};')
-        lines += [f'    assertOutcome(externalProperties.{outcome["success"]}Codigo);', '  }', '']
+        lines += [f'    assertOutcome(externalProperties.{outcome["success"]}Codigo);']
+        if lock:
+            lines += ['    verify(conexionBd).confirmar();', '    verify(conexionBd).cerrar();']
+        lines += ['  }', '']
     handled = set()
     for index, polarity in enumerate(paths, 1):
         for s, trail in _reached(batch['flow'], polarity):
@@ -617,5 +777,27 @@ def test_source(plan, batch):
                 lines.append(f'    assertOutcome(externalProperties.{outcome["success"]}Codigo);')
             else:
                 lines.append(f'    assertOutcome(externalProperties.{outcome["generalFailure"]}Codigo);')
+                if lock:
+                    lines += ['    verify(conexionBd).revertir();', '    verify(conexionBd).cerrar();']
             lines += ['  }', '']
+    parsed = set()
+    for index, polarity in enumerate(paths, 1):
+        for parse in _parses(batch['flow'], polarity):
+            head, _, field = parse['source'].partition('.')
+            producer = producers.get(head)
+            if parse['id'] in parsed or parse['onFailure'] != 'abort' or producer is None:
+                continue
+            parsed.add(parse['id'])
+            returns = methods[(producer['port'], producer['method'])]['returns']
+            payloads = [('JsonInvalido', 'no es json')] + ([('CampoObligatorioAusente', '{}')] if any(f['required'] for f in parse['fields']) else [])
+            for label_, payload in payloads:
+                lines += ['  @Test', f'  public void run_falla_{parse["id"]}_{label_}_debeRegistrarFalloGeneral() {{', f'    preparar{index}();']
+                if field:
+                    lines += [f'    {returns} malo = new {returns}();', f'    malo.set{upper(field)}({literal(payload)});', f'    doReturn(malo).when({stub(producer)};']
+                else:
+                    lines.append(f'    doReturn({literal(payload)}).when({stub(producer)};')
+                lines += ['    service.run("[idTx=test]", "test");', f'    assertOutcome(externalProperties.{outcome["generalFailure"]}Codigo);']
+                if lock:
+                    lines += ['    verify(conexionBd).revertir();', '    verify(conexionBd).cerrar();']
+                lines += ['  }', '']
     return '\n'.join(lines + ['}', ''])

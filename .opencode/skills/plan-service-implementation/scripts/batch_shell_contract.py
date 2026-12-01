@@ -23,6 +23,10 @@ FIELD_TYPES = PRIMITIVES + ('Double',)
 TRANSFORMS = {'group-by': ('source', 'key', 'into', 'group', 'itemsField'),
               'match': ('group', 'itemsField', 'other', 'key', 'into', 'intoDto', 'map'),
               'diff-filter': ('source', 'left', 'right', 'into', 'intoDto', 'map')}
+PARSE_JSON = 'parse-json'
+PARSE_JSON_KEYS = ('source', 'into', 'intoDto', 'fields', 'onFailure')
+JSON_INT_LIST = 'List<Integer>'
+JSON_TYPES = ('String', 'Integer', 'Boolean', JSON_INT_LIST)
 GENERIC_FIELDS = {'log4jDir', *(code + part for code in ('idf0', 'idf1', 'idt1', 'idt2', 'idt3') for part in ('Codigo', 'Mensaje'))}
 # The payment archetype template always binds these keys/fields in PropertiesExterno (REST timeouts and the SOAP decrypt proxy).
 PAYMENT_WS_KEYS = ('ws.ebsConsultaClavesWS.url', 'ws.ebsConsultaClavesWS.max.request.timeout',
@@ -60,7 +64,7 @@ def features_of(generation):
                      if isinstance(m, dict) and str(m.get('backendSupport', '')).startswith('supported'))
 
 
-def _validate_ports_flow(batch, evidence):
+def _validate_ports_flow(batch, evidence, payment=False):
     """Orchestration of the Sparx flow against generated ports; no concrete integration is implied."""
     omitted = batch['omittedBehavior']
     require(isinstance(omitted, list) and omitted, 'ports-flow scope requires explicit omittedBehavior')
@@ -94,7 +98,8 @@ def _validate_ports_flow(batch, evidence):
             keys(field, ('name', 'type'), ('name', 'type'))
             ftype = field['type']
             require(identifier(field['name']) not in fnames and isinstance(ftype, str) and (
-                ftype in FIELD_TYPES or (ftype.startswith('List<') and ftype.endswith('>') and ftype[5:-1] in all_dtos)),
+                ftype in FIELD_TYPES or (ftype.startswith('List<') and ftype.endswith('>') and ftype[5:-1] in all_dtos)
+                or (payment and ftype == JSON_INT_LIST)),
                 'invalid dto field')
             fnames.add(field['name'])
         dtos[name] = {f['name']: f['type'] for f in dto['fields']}
@@ -133,6 +138,7 @@ def _validate_ports_flow(batch, evidence):
 
     seen = set()
     used_methods = set()
+    logged = set()
     port_fields = {pid[:1].lower() + pid[1:] for pid in ports}
 
     def operand(text, env):
@@ -191,9 +197,12 @@ def _validate_ports_flow(batch, evidence):
             extra = {'call': {'port', 'method', 'args', 'result', 'onFailure'}, 'for-each': {'list', 'item', 'steps'},
                      'if': cond_keys | {'then', 'else'}, 'guard': cond_keys}
             extra.update({k: set(v) for k, v in TRANSFORMS.items()})
-            require(kind in extra, f'unsupported flow step kind {kind!r}')
+            if payment:
+                extra[PARSE_JSON] = set(PARSE_JSON_KEYS)
+            require(kind in extra, f'unsupported flow step kind {kind!r}' + (
+                ' (parse-json exists only in the payment profile, PSH-D-015)' if kind == PARSE_JSON else ''))
             required = {'call': {'port', 'method', 'args', 'onFailure'}, 'for-each': {'list', 'item', 'steps'},
-                        'if': {'then'}, 'guard': set()}
+                        'if': {'then'}, 'guard': set(), PARSE_JSON: set(PARSE_JSON_KEYS)}
             required.update({k: set(v) for k, v in TRANSFORMS.items()})
             required = required[kind]
             keys(step, common | extra[kind], common | required)
@@ -212,6 +221,8 @@ def _validate_ports_flow(batch, evidence):
                 used_methods.add((step['port'], step['method']))
                 if 'result' in step:
                     require(returns != 'void' and identifier(step['result']) not in env, 'invalid call result variable')
+                    if step['onFailure'] == 'log':
+                        logged.add(step['result'])
                     require(step['result'] not in RESERVED_LOCALS and step['result'] not in port_fields,
                             'call result variable collides with a generated name')
                     env[step['result']] = returns
@@ -224,10 +235,11 @@ def _validate_ports_flow(batch, evidence):
                 require(identifier(step['item']) not in env, 'loop variable already declared')
                 require(step['item'] not in RESERVED_LOCALS and step['item'] not in port_fields, 'loop variable collides with a generated name')
                 walk(step['steps'], {**env, step['item']: item_type}, depth + 1)
-            elif kind in TRANSFORMS:
+            elif kind in TRANSFORMS or kind == PARSE_JSON:
                 require(identifier(step['into']) not in env and step['into'] not in RESERVED_LOCALS
                         and step['into'] not in port_fields, 'transform result variable invalid or already declared')
-                env[step['into']] = _transform(step, env, dtos)
+                env[step['into']] = (_parse_json(step, env, dtos, in_loop, logged) if kind == PARSE_JSON
+                                     else _transform(step, env, dtos))
             elif kind == 'guard':
                 require(in_loop, 'guard only inside for-each')
                 condition(step, env)
@@ -290,6 +302,34 @@ def _transform(step, env, dtos):
     return f'List<{step["intoDto"]}>'
 
 
+def _parse_json(step, env, dtos, in_loop, logged=frozenset()):
+    """PSH-D-015: a String holding an embedded JSON document is read into typed fields of a declared dto.
+
+    Target types come from the dto field (String, Integer, Boolean, List<Integer>); `json` is a dotted path; `required`
+    fields missing or of the wrong type fail the step; optional ones stay null. Failure: abort (general failure) or skip-item."""
+    source = step['source']
+    require(isinstance(source, str) and source, 'parse-json needs a String source expression')
+    head, _, field = source.partition('.')
+    require(head in env, f'unknown variable {head!r}')
+    require(head not in logged, 'parse-json source comes from a call with onFailure log (it may be null): use abort or skip-item for that call')
+    vtype = env[head] if not field else _field_of(env[head], field, dtos)
+    require(vtype == 'String', 'parse-json source must be a String (variable or dto field)')
+    target = step['intoDto']
+    require(target in dtos and isinstance(step['fields'], list) and step['fields'], 'parse-json needs a declared target dto and fields')
+    done = set()
+    for entry in step['fields']:
+        keys(entry, ('to', 'json', 'required'), ('to', 'json', 'required'))
+        ftype = _field_of(target, entry['to'], dtos)
+        require(entry['to'] not in done and ftype in JSON_TYPES, f'parse-json target {entry["to"]!r} must be a new String/Integer/Boolean/List<Integer> field')
+        require(isinstance(entry['json'], str) and JSON_PATH.fullmatch(entry['json']) and isinstance(entry['required'], bool),
+                'parse-json field needs a dotted json path and a boolean required')
+        done.add(entry['to'])
+    require(step['onFailure'] in ('abort', 'skip-item'), 'parse-json failure policy is abort or skip-item')
+    require(step['onFailure'] != 'skip-item' or in_loop, 'skip-item only inside for-each')
+    require(step['onFailure'] != 'abort' or not in_loop, 'abort is not supported inside for-each; use skip-item')
+    return target
+
+
 VERBS = ('GET', 'POST', 'PATCH')
 JSON_PATH = re.compile(r'^[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*$')
 RESULTS = ('none', 'scalar', 'single', 'list')
@@ -303,6 +343,7 @@ def _ref(text, params, dtos):
     kind = params[name]
     if field:
         require(kind in dtos and field in dtos[kind], f'unknown field {text!r}')
+        require(dtos[kind][field] != JSON_INT_LIST, 'List<Integer> dto fields are only filled by parse-json')
         return dtos[kind][field]
     require(kind in PRIMITIVES, f'argument {name!r} is not a primitive')
     return kind
@@ -367,9 +408,13 @@ def validate_adapters(batch, evidence):
             require(method.get('assumed') is True, 'adapter methods must be marked assumed')
             evidence(method)
             if port['kind'] == 'db':
-                keys(method, ('name', 'sql', 'bind', 'result', 'columns', 'assumed', 'evidence'),
+                keys(method, ('name', 'sql', 'bind', 'result', 'columns', 'assumed', 'evidence', 'lock'),
                      ('name', 'sql', 'bind', 'result', 'columns', 'assumed', 'evidence'))
                 require(isinstance(method['sql'], str) and method['sql'].strip(), 'sql required')
+                if 'lock' in method:
+                    require(method['lock'] is True and method['result'] in ('single', 'list')
+                            and re.search(r'\bFOR\s+UPDATE\b', method['sql'], re.I),
+                            'lock needs a single/list query whose own sql contains FOR UPDATE (the lock text is spec-owned)')
                 require(isinstance(method['bind'], list) and method['sql'].count('?') == len(method['bind']),
                         'bind must match the sql placeholders')
                 for ref in method['bind']:
@@ -387,7 +432,8 @@ def validate_adapters(batch, evidence):
                     for col in cols:
                         keys(col, ('column', 'field'), ('column', 'field'))
                         require(isinstance(col['column'], str) and col['column'].strip()
-                                and col['field'] in dtos[inner] and col['field'] not in fields, 'invalid column mapping')
+                                and col['field'] in dtos[inner] and col['field'] not in fields
+                                and dtos[inner][col['field']] != JSON_INT_LIST, 'invalid column mapping')
                         fields.add(col['field'])
                 else:
                     require(cols == [], 'columns only apply to dto results')
@@ -477,8 +523,26 @@ def adapter_kinds(batch):
     return sorted({ports[a['port']] for a in batch.get('adapters', ())})
 
 
-def adapter_properties(batch):
-    """Operator-provided keys derived from the adapter kinds; never carry values."""
+def uses_parse_json(batch):
+    """PSH-D-015: some flow step reads an embedded JSON document (generates util/JsonEmbebido)."""
+    def scan(steps):
+        return any(s.get('kind') == PARSE_JSON or scan(s.get('steps') or []) or scan(s.get('then') or []) or scan(s.get('else') or [])
+                   for s in steps or [])
+    return scan((batch or {}).get('flow'))
+
+
+def uses_lock(batch):
+    """Run-scoped transaction (PSH-D-011): some db method declares a row lock."""
+    ports = {p['id']: p['kind'] for p in (batch or {}).get('ports', ())}
+    return any(m.get('lock') for a in (batch or {}).get('adapters', ()) if ports.get(a['port']) == 'db' for m in a['methods'])
+
+
+def adapter_properties(batch, profile=None):
+    """Operator-provided keys derived from the adapter kinds; never carry values.
+
+    The payment profile shares the template REST timeout keys (rest.connect.timeout.ms / rest.read.timeout.ms), so only the
+    per-port base URL is added there.
+    """
     out = []
     ports = {p['id']: p['kind'] for p in batch.get('ports', ())}
     kinds = adapter_kinds(batch)
@@ -490,8 +554,9 @@ def adapter_properties(batch):
         for adapter in batch['adapters']:
             if ports[adapter['port']] == 'rest':
                 pid = adapter['port']
-                out += [(f'rest.{pid.lower()}.url', f'rest{pid}Url', False),
-                        (f'rest.{pid.lower()}.timeout.ms', f'rest{pid}TimeoutMs', False)]
+                out.append((f'rest.{pid.lower()}.url', f'rest{pid}Url', False))
+                if profile != PAYMENT_PROFILE:
+                    out.append((f'rest.{pid.lower()}.timeout.ms', f'rest{pid}TimeoutMs', False))
     if 'mail' in kinds:
         out += [('mail.smtp.host', 'mailSmtpHost', False), ('mail.smtp.port', 'mailSmtpPort', False),
                 ('mail.smtp.user', 'mailSmtpUser', False), ('mail.smtp.password', 'mailSmtpPassword', True),
@@ -499,10 +564,12 @@ def adapter_properties(batch):
     return [{'key': k, 'field': f, 'secret': s} for k, f, s in out]
 
 
-def maven_additions(batch):
+def maven_additions(batch, profile=None):
+    """Justified service-specific dependencies. The payment POM already declares jackson/httpclient (REST client module) and
+    plain JDBC needs only the operator's external driver (never invented), so there only the mail library is added."""
     kinds = adapter_kinds(batch)
     out = []
-    if 'rest' in kinds:
+    if 'rest' in kinds and profile != PAYMENT_PROFILE:
         out += [{'groupId': 'com.fasterxml.jackson.core', 'artifactId': 'jackson-databind', 'version': '2.9.10.8',
                  'justification': 'JSON body/response handling of the REST adapters', 'requiredBy': 'util/RestClienteHttp'},
                 {'groupId': 'org.apache.httpcomponents', 'artifactId': 'httpclient', 'version': '4.5.13',
@@ -511,6 +578,21 @@ def maven_additions(batch):
         out.append({'groupId': 'com.sun.mail', 'artifactId': 'javax.mail', 'version': '1.6.2',
                     'justification': 'SMTP notification adapter', 'requiredBy': 'port mail adapter'})
     return out
+
+
+REQUIRED_PLACEHOLDER = re.compile(r'<<\s*REQUIRED\b', re.I)
+
+
+def placeholders(node, path='batch'):
+    """A `<<REQUIRED:...>>` value in the IR means a spec-owned input is still missing: planning stops, it is never invented."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            placeholders(value, f'{path}.{key}')
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            placeholders(value, f'{path}[{index}]')
+    elif isinstance(node, str):
+        require(not REQUIRED_PLACEHOLDER.search(node), f'unresolved <<REQUIRED:...>> placeholder at {path}: the spec-owned value is missing')
 
 
 def validate(batch, features=frozenset(), profile=PROFILE):
@@ -522,9 +604,13 @@ def validate(batch, features=frozenset(), profile=PROFILE):
     require(profile in PROFILES, f'unsupported batch profile {profile!r}')
     payment = profile == PAYMENT_PROFILE
     if payment:
-        require(isinstance(batch, dict) and 'variant' not in batch and batch.get('scope') in (None, STRUCTURE_ONLY),
-                'unsupported batch IR for this profile: only structure-only or the bounded SFTP/REST/file flow (no variant, '
-                'no ports-flow)')
+        require(isinstance(batch, dict) and 'variant' not in batch and batch.get('scope') in (None, STRUCTURE_ONLY, PORTS_FLOW),
+                'unsupported batch IR for this profile: only structure-only, the bounded SFTP/REST/file flow or ports-flow '
+                '(no variant)')
+        require(batch.get('scope') != PORTS_FLOW or 'adapters' in batch,
+                'unsupported batch IR for this profile: ports-flow needs explicit adapters (this archetype never ships '
+                'adapters that only raise OperacionNoImplementadaException)')
+        placeholders(batch)
         require(features == PAYMENT_FEATURES, 'the payment profile needs its archetype feature modules '
                 '(rest-json-client, credential-decrypt-soap, sftp-transfer)')
     if isinstance(batch, dict) and batch.get('variant') == 'payment-sync-v1':
@@ -537,7 +623,7 @@ def validate(batch, features=frozenset(), profile=PROFILE):
     extra_keys = ('scope', 'omittedBehavior') if structure else (
         ('scope', 'omittedBehavior', 'dtos', 'ports', 'flow') if ports_flow else ())
     extended = False
-    if payment and not structure:
+    if payment and not structure and not ports_flow:
         import batch_shell_flow
         extended = batch_shell_flow.is_extended(batch)
     optional = ('adapters',) if ports_flow else (batch_shell_flow.TOP_KEYS if extended else ())
@@ -577,7 +663,7 @@ def validate(batch, features=frozenset(), profile=PROFILE):
         require(props[key]['secret'] is secret, f'property {key!r} has wrong secret classification')
 
     if ports_flow:
-        _validate_ports_flow(batch, evidence)
+        _validate_ports_flow(batch, evidence, payment)
         return batch
     if structure:
         omitted = batch['omittedBehavior']

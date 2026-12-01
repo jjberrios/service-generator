@@ -87,7 +87,13 @@ class PaymentProfileTests(PaymentFixture, unittest.TestCase):
         self.assertEqual(plan['mavenAdditions'], [])
         paths = {e['path'] for e in plan['files']['generate']}
         self.assertIn(BASE + 'client/ExampleHttpClient.java', paths)
-        self.assertEqual(len(paths), 20)
+        self.assertEqual(len(paths), 21)
+        self.assertEqual(len(plan['files']['generate']), len(paths))
+        self.assertIn('config/Example.properties', paths)
+        self.assertIn('config/log4j.properties', paths)
+        by_path = {e['path']: e['componentType'] for e in plan['files']['generate']}
+        self.assertEqual(by_path['config/Example.properties'], 'batch-archetype-template')
+        self.assertNotIn('batch-config', by_path.values())
         self.assertFalse([p for p in paths if p.endswith('RestClienteHttp.java')])
         params = yaml.safe_load((self.ws / 'generation-parameters.yml').read_bytes())
         self.assertEqual(params['parameters']['profile'], ac.BATCH_SHELL_PAYMENT)
@@ -137,6 +143,11 @@ class PaymentRenderTests(PaymentFixture, unittest.TestCase):
         props = rendered[BASE + 'util/PropertiesExterno.java'][1]
         self.assertEqual(props.count('public String restReadTimeoutMs;'), 1)
         self.assertIn('public String HOST;', props)
+        config = rendered['config/Example.properties'][1]
+        self.assertIn('ftp.test.host=<<REQUIRED:ftp.test.host>>', config)
+        self.assertEqual(config.count('ftp.test.host='), 1)
+        self.assertIn('rest.connect.timeout.ms=<<REQUIRED:rest.connect.timeout.ms>>', config)
+        self.assertNotIn('batch-config', {ct for ct, _ in rendered.values()})
 
     def test_required_properties_include_template_bound_keys(self):
         records = bm.property_records(bp.build(self.repo, self.spec, self.cfg)['batch'], ac.BATCH_SHELL_PAYMENT)
@@ -157,6 +168,13 @@ class PaymentRenderTests(PaymentFixture, unittest.TestCase):
         self.assertEqual(manifest, (out / fm.MANIFEST).read_bytes())
         self.assertTrue((out / BASE / 'client/ExampleHttpClient.java').is_file())
         self.assertTrue((out / 'config/Example.properties').is_file())
+        self.assertTrue((out / 'config/log4j.properties').is_file())
+        self.assertIn('<<REQUIRED:LOG_DIR>>', (out / 'config/log4j.properties').read_text(encoding='utf-8'))
+        report = yaml.safe_load((self.ws / 'materialization-report.yml').read_bytes())
+        self.assertEqual(list(report['pendingDeploymentParameters']), ['LOG_DIR'])
+        self.assertEqual(report['pendingDeploymentParameters']['LOG_DIR']['files'], ['config/log4j.properties'])
+        required = yaml.safe_load((self.ws / 'required-properties.yml').read_bytes())
+        self.assertIn('LOG_DIR', required['pendingDeploymentParameters'])
         import validate_generated_service as validator
         result = validator.validate(self.repo, self.service)
         self.assertEqual(result['status'], 'passed', result['violations'])
@@ -188,7 +206,7 @@ class PaymentUnsupportedTests(PaymentFixture, unittest.TestCase):
         spec['batch']['steps'].insert(1, {'id': 'mail', 'kind': 'send-mail', 'evidence': EV})
         self.assert_stops(spec, 'unsupported step kind .send-mail.')
 
-    def test_mail_ports_flow_and_variant_are_unsupported(self):
+    def test_ports_flow_needs_adapters_and_variant_is_unsupported(self):
         features = contract.features_of(yaml.safe_load((self.arch / 'archetype.yml').read_bytes())['generation'])
         for key, value in (('scope', 'ports-flow'), ('variant', 'payment-sync-v1')):
             batch = copy.deepcopy(self.spec['batch'])

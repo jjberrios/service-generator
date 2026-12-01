@@ -98,3 +98,13 @@ ordinary discovery must never infer authorization from tool availability.
 - An earlier inherited test run incorrectly initiated offline Maven based on
   tool availability. It was interrupted and excluded from package evidence;
   the explicit opt-in above prevents recurrence in ordinary discovery.
+### Copia de Feature 300864 de `sod-customerBillStatus`
+
+El FULL materializer admite `output/sod-customerbillstatus-Feature-300864@ce39ca969d3`
+solo como destino explícito de `sod-customerBillStatus`, no como identificador de
+servicio. `target.output_directory` en el input de planificación y
+`service.outputDirectory` en el plan FULL deben coincidir. La carpeta debe existir,
+no puede redirigir a otra ubicación y su manifiesto debe identificar ese servicio.
+No se amplía la sintaxis de identificadores ni se cambia el destino predeterminado.
+Esta selección no equivale a un plan funcional ni autoriza publicación: siguen
+siendo obligatorios el gate vigente, la factibilidad FULL y la protección de archivos.

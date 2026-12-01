@@ -89,6 +89,10 @@ The reference `checkstyle.xml` is a mandatory quality gate (D-014) for generated
 `(`, locals near first use, named constants instead of magic numbers) and never weaken, suppress or exclude
 rules. A syntax parse is not Checkstyle; a gate that cannot run is `unverified`.
 
+Also apply `.opencode/skills/service-workspace/code-quality-policy.md`: plan tests for every class and branch
+(100% coverage target), record each uncovered component as an explicit coverage gap with its reason, and plan
+code that avoids the listed Sonar-style issues. Never check Sonar; never claim coverage without JaCoCo evidence.
+
 Generic REST orchestration (claro-spring-ms 1.0.1): when `service-spec.yml` has
 `pattern: rest-orchestration-ir` with a closed IR, plan it with
 `.opencode/skills/plan-service-implementation/scripts/rest_orchestration_ir_plan.py <service> --archetype <archetype>`

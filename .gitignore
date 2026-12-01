@@ -11,7 +11,7 @@
 !/input/reference/.gitkeep
 /input/sparx/*
 !/input/sparx/.gitkeep
-/sparx_history/*
+/sparx_history/
 
 # IDE y sistema operativo
 .idea/
@@ -65,3 +65,18 @@ settings-local.xml
 
 /input/contracts/*
 !/input/contracts/.gitkeep
+
+# Scripts y archivos sueltos en la raiz (scratch)
+/build_ir.py
+/GlobalExceptionHandler.java
+
+# Arquetipos corporativos (hosts internos, repos Maven, imagenes Docker): solo locales
+/archetypes/*
+!/archetypes/.gitkeep
+
+# Capturas y snapshots de navegador (contenido Sparx corporativo)
+/.playwright-mcp/
+
+# Acceso a BD interna y config local de opencode
+/tools/buro_readonly.py
+/opencode.json

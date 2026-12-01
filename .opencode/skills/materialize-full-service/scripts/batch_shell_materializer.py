@@ -4,7 +4,7 @@ import json
 import re
 import yaml
 
-from batch_shell_contract import PROFILE, PROFILES, PAYMENT_PROFILE, PAYMENT_KEYS, GENERIC_KEYS, features_of, require, validate, adapter_properties, adapter_kinds, limitations_accepted
+from batch_shell_contract import PROFILE, PROFILES, PAYMENT_PROFILE, PAYMENT_KEYS, GENERIC_KEYS, features_of, require, validate, adapter_properties, adapter_kinds, limitations_accepted, uses_lock
 import batch_shell_plan as planner
 from artifact_reads import load_yaml, reuse_preparation
 
@@ -39,11 +39,11 @@ def required_keys(batch, profile=None):
     technical = (GENERIC_KEYS | PAYMENT_KEYS) if profile == PAYMENT_PROFILE else (
         GENERIC_KEYS | (set(WS_KEYS) if decrypt_used(batch) else set()))
     return (sorted(technical)
-            + [p['key'] for p in batch['properties']] + [p['key'] for p in adapter_properties(batch)])
+            + [p['key'] for p in batch['properties']] + [p['key'] for p in adapter_properties(batch, profile)])
 
 
-def secret_keys(batch):
-    return {p['key'] for p in list(batch['properties']) + adapter_properties(batch) if p['secret']}
+def secret_keys(batch, profile=None):
+    return {p['key'] for p in list(batch['properties']) + adapter_properties(batch, profile) if p['secret']}
 
 
 def documented_defaults(batch):
@@ -55,8 +55,8 @@ def documented_defaults(batch):
 
 def property_records(batch, profile=None):
     declared = {p['key']: p for p in batch['properties']}
-    adapters_keys = {p['key'] for p in adapter_properties(batch)}
-    secrets, defaults = secret_keys(batch), documented_defaults(batch)
+    adapters_keys = {p['key'] for p in adapter_properties(batch, profile)}
+    secrets, defaults = secret_keys(batch, profile), documented_defaults(batch)
     records = []
     for key in required_keys(batch, profile):
         secret = key in secrets
@@ -83,10 +83,66 @@ def config_source(batch, profile=None):
     return '\n'.join(lines) + '\n'
 
 
+REQUIRED_TOKEN = re.compile(r'<<REQUIRED:([^>]+)>>')
+
+
+def template_config(text, batch):
+    """Archetype-owned properties skeleton (PSH-D-009) plus the service keys, each a <<REQUIRED:key>> placeholder (never a value)."""
+    lines = [text.rstrip('\n')]
+    keys = [p for p in list(batch['properties']) + adapter_properties(batch, PAYMENT_PROFILE)]
+    if keys:
+        lines += ['', '# Claves propias del servicio (derivadas de la especificacion Sparx)']
+        for prop in keys:
+            if prop['secret']:
+                lines.append('# secreta: definir fuera del control de versiones')
+            lines.append(f"{prop['key']}=<<REQUIRED:{prop['key']}>>")
+    return '\n'.join(lines) + '\n'
+
+
+def pending_deployment_parameters(result, batch, profile):
+    """Environment values still to be supplied: every <<REQUIRED:name>> in a generated file. Property keys are reported by
+    required-properties.yml; the rest (for example LOG_DIR of config/log4j.properties) are deployment parameters (PSH-D-009)."""
+    if profile != PAYMENT_PROFILE:
+        return {}
+    keys = set(required_keys(batch, profile))
+    pending = {}
+    for path in sorted(p for p in result if p.startswith('config/')):
+        for name in REQUIRED_TOKEN.findall(result[path][1]):
+            if name not in keys:
+                pending.setdefault(name, {'files': [], 'source': 'archetype template placeholder, never invented'})['files'].append(path)
+    return pending
+
+
 def payment_readme(text, batch):
     """The payment README is static apart from the description marker; service keys are appended."""
     marker = '<!-- La descripcion funcional la completa el generador desde la especificacion (Sparx). -->'
     require(marker in text, 'payment README description marker missing')
+    if ports_flow(batch):
+        omitted = '\n'.join(f"- {i['id']}: {i['description']}" for i in batch['omittedBehavior'])
+        kinds = adapter_kinds(batch)
+        description = ('Proceso batch cuyo flujo (segun la especificacion funcional, Sparx) esta orquestado en el servicio contra puertos '
+                       '(`port`) con adaptadores ' + (', '.join(sorted(kinds)) or 'sin integracion concreta') + '. Los adaptadores usan SQL, '
+                       'rutas, cuerpos y plantillas de correo declarados en la especificacion (supuestos registrados en '
+                       '`assumptions-register.yml`); validar contra los sistemas reales. La programacion periodica es externa al batch '
+                       '(planificador del entorno). Comportamiento no definido o aceptado como limitacion:\n\n' + omitted)
+        if kinds:
+            pre = []
+            if 'db' in kinds:
+                pre.append('- Driver JDBC de la base de datos en el classpath de ejecucion (no se incluye en el proyecto) y `bd.*`'
+                           + (' (los accesos con bloqueo `FOR UPDATE` comparten una transaccion de toda la ejecucion)' if uses_lock(batch) else ''))
+            if 'rest' in kinds:
+                pre.append('- Servicios REST accesibles (`rest.<puerto>.url`; timeouts `rest.connect.timeout.ms` y `rest.read.timeout.ms`)')
+            if 'mail' in kinds:
+                pre.append('- Servidor SMTP accesible (`mail.smtp.*`, `mail.from`)')
+            pre.append('- Planificador externo que invoque el jar con la frecuencia requerida')
+            description += '\n\nPrerrequisitos adicionales:\n\n' + '\n'.join(pre)
+        text = text.replace(marker, description)
+        keys = [k for k in required_keys(batch, PAYMENT_PROFILE) if k not in set(GENERIC_KEYS | PAYMENT_KEYS)]
+        secrets = secret_keys(batch, PAYMENT_PROFILE)
+        if keys:
+            text = text.rstrip('\n') + '\n\n## Claves propias del servicio\n\n' + '\n'.join(
+                f'- `{k}`' + (' (secreta)' if k in secrets else '') for k in keys) + '\n'
+        return text
     if structure_only(batch):
         omitted = '\n'.join(f"- {i['id']}: {i['description']}" for i in batch['omittedBehavior'])
         description = ('Proceso batch del que solo se ha generado la estructura (plantilla del arquetipo, clase principal, servicio, '
@@ -589,12 +645,14 @@ def render_project(plan, repo):
                     text, n = re.subn(r'[ \t]*@Value\("[^"]*"\)\n[ \t]*public String ' + re.escape(field) + r';\n\n?', '', text)
                     require(n == 1, 'pruned properties field not found in template')
                 addition = '\n'.join(f'  @org.springframework.beans.factory.annotation.Value("${{{p["key"]}}}")\n  public String {p["field"]};\n'
-                                     for p in list(batch['properties']) + adapter_properties(batch))
+                                     for p in list(batch['properties']) + adapter_properties(batch, plan['plan']['profile']))
                 if addition:
                     before, tail = text.rsplit('}', 1)
                     text = before.rstrip('\n') + '\n\n' + addition + '}' + tail
             elif rel == 'README.MD':
                 text = fill_readme(text, batch, plan)
+            elif rel == 'config/@@PROPERTIES_FILE_BASENAME@@.properties':
+                text = template_config(text, batch)
             elif rel == 'pom.xml' and plan.get('mavenAdditions'):
                 deps = ''.join(
                     f'      <!-- adicion justificada: {a["justification"]} (requerida por {a["requiredBy"]}) -->\n'
@@ -625,7 +683,10 @@ def render_project(plan, repo):
             import batch_adapters as ba
             stem = Path(path).stem
             if ct == 'batch-support':
-                text = (ba.rest_cliente_source(plan, batch) if stem == 'RestClienteHttp' else ba.conexion_bd_source(plan))
+                text = (ba.rest_cliente_source(plan, batch) if stem == 'RestClienteHttp'
+                        else ba.json_embebido_source(plan) if stem == 'JsonEmbebido' else ba.conexion_bd_source(plan, batch))
+            elif stem == 'JsonEmbebidoTest':
+                text = ba.json_embebido_test_source(plan)
             else:
                 port = next(p for p in batch['ports'] if p['id'] + 'ImplTest' == stem)
                 text = ba.adapter_test_source(plan, batch, port)
@@ -719,6 +780,9 @@ def _materialize_checked(repo, service, dry_run=False):
               'payloadTreeSha256': tree_hash, 'manifestSha256': fm.sha(dump(manifest)), 'unsupported': [],
               'validation': {'maven': 'not-run', 'compilation': 'not-verified', 'tests': 'not-run',
                              'jacoco': 'not-verified', 'checkstyle': 'not-applicable'}}
+    pending = pending_deployment_parameters(rendered, plan['batch'], profile)
+    if pending:
+        report['pendingDeploymentParameters'] = pending
     if dry_run:
         return report
     # Preparation reuse must never turn into cached authority. Revalidate live
@@ -731,6 +795,8 @@ def _materialize_checked(repo, service, dry_run=False):
     # Manifest is guarded too. Excluded local environment files are never enumerated/read.
     publish(output, ws.dir, payload, dump(manifest))
     properties = {'schemaVersion': 1, 'service': service, 'keys': property_records(plan['batch'], profile)}
+    if pending:
+        properties['pendingDeploymentParameters'] = pending
     trace = {'schemaVersion': 1, 'service': service, 'tests': [
         {'method': 'run_cuandoFlujoExitoso_debeCerrarConexiones', 'evidence': plan['batch']['sourceBindings'], 'status': 'generated-not-executed'},
         {'method': 'run_cuandoFallaConexion_noDebePropagar', 'source': 'archetype-error-lifecycle', 'status': 'generated-not-executed'}],

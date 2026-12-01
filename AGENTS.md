@@ -191,7 +191,9 @@ may be planned autonomously when their functional need is evidenced and the back
 supports them. Record evidence, compatibility and justification in the plan;
 preserve baseline files/dependencies and do not revise the frozen archetype. A
 technology replacement, invented business semantics or unsupported backend remains
-outside this autonomy. Java output still goes only through the guarded materializer.
+outside this autonomy. Automated Java generation still goes only through the
+guarded materializer. Direct maintenance requires the explicit authorization
+described below.
 
 Runtime connection values and credentials are external prerequisites, not reasons
 to ask for secrets during static generation. Use only the selected profile's
@@ -453,7 +455,21 @@ Delegation: only when the user explicitly states in the conversation that the ag
 overwrite and historical reattestation stay manual, business behavior is never invented (conservative option, reported as an assumption). The consolidation, parameter,
 planning and materialization scripts enforce the gate themselves.
 
-Java for a service is written only by the deterministic FULL materializer (skill `materialize-full-service`, `workspace_cli.py materialize <service>`), which recomputes the consistency gate, protects manual files, writes through `guard_write` and stops on unsupported components; `@service-generator` has no direct edit permission on `output/**`. A generic validator and a preventive style lint exist, but only the actual Checkstyle execution can pass a Checkstyle gate required by the selected archetype (D-014 for claro-spring-ms/1.0.1). An archetype whose reference has no Checkstyle has no such mandatory gate; absence is not a pass.
+Automated Java generation uses only the deterministic FULL materializer (skill `materialize-full-service`, `workspace_cli.py materialize <service>`), which recomputes the consistency gate, protects manual files, writes through `guard_write` and stops on unsupported components; `@service-generator` has no direct edit permission on `output/**`. A generic validator and a preventive style lint exist, but only the actual Checkstyle execution can pass a Checkstyle gate required by the selected archetype (D-014 for claro-spring-ms/1.0.1). An archetype whose reference has no Checkstyle has no such mandatory gate; absence is not a pass.
+
+### Explicitly authorized manual maintenance
+
+The interactive coding assistant may directly edit Java in an existing project
+under `output/` when the user explicitly authorizes direct editing in the current
+conversation and identifies the exact project and change scope. This is manual
+maintenance, not generation, and does not require a cleared generation gate.
+Touch only files needed for that scope; preserve unrelated user changes, other
+endpoints and other copies of the project. Follow the specified source evidence
+and do not invent behavior. Do not change inputs, reviews, checkpoints or
+generation manifests as part of the manual edit. The orchestrator's permissions
+and the generator's gates and file protection remain unchanged; subsequent
+generation treats these edits as manual modifications. This exception does not
+authorize Maven, database access or deployment.
 The following materializer capabilities describe its currently supported technical profile, not requirements to transplant into every extracted archetype. Before using a different archetype, establish backend support for its Java version, templates, persistence and test framework; stop on unsupported profiles instead of rewriting the archetype to match the backend.
 For the supported pattern the materializer generates JUnit 5/Mockito tests with a rule traceability register and a static JaCoCo scope report (`tests-traceability.yml`, `coverage-scope.yml`, always `not-verified`); persistence tests need an explicitly authorized test-database dependency.
 Declared parameter/DTO constraints are exercised through Bean Validation, audit dates use an injectable `Clock` (system default zone, never SYSDATE), and `coverage-scope.yml` reports tool states honestly (Maven/Checkstyle/JaCoCo never claimed).
@@ -481,6 +497,28 @@ Existing output files modified by hand (or listed as user-owned) are preserved; 
   (`question-policy.md`): clear reference evidence, approved decisions and
   unsupported backends are never turned into repeated questions.
 - Official Maven tests run only with `SERVICE_GENERATOR_AUTHORIZED_MAVEN_TESTS=1`.
+
+## Read-only Oracle DEV access (BURODB_DEV)
+
+The only authorized way for agents to query a database is
+`python -B tools/buro_readonly.py <operation>` against Oracle DEV `BURODB_DEV`
+(read-only). It has a fixed destination, predefined SELECT operations, no free
+SQL, no `NEXTVAL`, no `FOR UPDATE`, and runs inside `SET TRANSACTION READ ONLY`.
+Never write, alter, delete, call procedures, consume sequences or connect to any
+other database, nor via other tools or ad hoc drivers. The password comes only from
+the local environment variable `BURO_DB_PASSWORD` or the git-ignored root `.env`
+(template `.env.example`), which only the script reads; never ask for it in the chat,
+store it, print it or read environment/secret files. Do not extend the script's
+operations without explicit user approval. This rule guides the agent; it does not
+change the Oracle account's permissions.
+
+## Generated code quality and coverage
+
+Every generated or manually maintained service follows
+`.opencode/skills/service-workspace/code-quality-policy.md`: preventive Sonar-style
+rules and a 100% coverage target (a planned test per class and branch; gaps reported
+explicitly). Sonar is never queried during generation, and no Sonar/JaCoCo result is
+claimed without real evidence.
 
 ## Portable OpenCode V2 operation
 
