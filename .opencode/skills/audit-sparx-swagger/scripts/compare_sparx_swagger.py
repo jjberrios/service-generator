@@ -651,12 +651,13 @@ def stamp_pages(findings, source_root: Path):
         for evidence in finding['evidence']['sparx']:
             page = evidence.get('page')
             if page and (source_root / page).is_file():
-                evidence['pageSha256'] = currency.sha(source_root / page)
-                pages[page] = evidence['pageSha256']
+                if page not in pages:
+                    pages[page] = currency.sha(source_root / page)
+                evidence['pageSha256'] = pages[page]
     return pages
 
 
-def build_registry(service, openapi_path, detail_path, authority_path, output, supplemental_path=None, decisions_path=None, snapshot_manifest=None, repo=None, workspace=None):
+def build_registry(service, openapi_path, detail_path, authority_path, output, supplemental_path=None, decisions_path=None, snapshot_manifest=None, repo=None, workspace=None, *, manifest_data=None):
     repo = Path(repo or Path.cwd()).resolve()
     openapi, detail, authority = load_yaml(openapi_path), load_yaml(detail_path), load_yaml(authority_path)
     branch_node = (detail.get('authority') or {}).get('branch') or {}
@@ -664,7 +665,8 @@ def build_registry(service, openapi_path, detail_path, authority_path, output, s
         raise SystemExit('endpoint detail does not identify the authoritative branch; run the snapshot step first')
     branch_label = f"rama autoritativa {branch_node.get('pagePathPrefix', '')} ({branch_node.get('branchRootId')})"
     # Currency of BOTH sources (Swagger file and Sparx export) and of the snapshot artifacts; stale sources abort the audit.
-    manifest = load_yaml(Path(snapshot_manifest)) if snapshot_manifest else None
+    manifest = manifest_data if manifest_data is not None else (
+        load_yaml(Path(snapshot_manifest)) if snapshot_manifest else None)
     if manifest is None:
         raise SystemExit('a snapshot manifest is required to verify source currency; run snapshot_sources.py first')
     if manifest.get('service') != service:
@@ -698,8 +700,9 @@ def build_registry(service, openapi_path, detail_path, authority_path, output, s
         'discardedCandidates': auditor.discarded,
         'readOnlyAudit': True,
     }
-    Path(output).parent.mkdir(parents=True, exist_ok=True)
-    Path(output).write_text(yaml.safe_dump(registry, sort_keys=False, allow_unicode=True, width=200), encoding='utf-8')
+    if output is not None:
+        Path(output).parent.mkdir(parents=True, exist_ok=True)
+        Path(output).write_text(yaml.safe_dump(registry, sort_keys=False, allow_unicode=True, width=200), encoding='utf-8')
     return registry
 
 

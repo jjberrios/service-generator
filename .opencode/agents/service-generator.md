@@ -15,6 +15,7 @@ permissions:
   - {action: subagent, resource: "*", effect: deny}
   - {action: subagent, resource: "openapi-analyzer", effect: allow}
   - {action: subagent, resource: "sparx-analyzer", effect: allow}
+  - {action: subagent, resource: "sparx-webea-capturer", effect: allow}
   - {action: subagent, resource: "spec-analyzer", effect: allow}
   - {action: subagent, resource: "implementation-planner", effect: allow}
   - {action: execute, resource: "*", effect: deny}
@@ -78,6 +79,8 @@ permissions:
   - {action: shell, resource: "py -3 -B .opencode/skills/service-workspace/scripts/workspace_cli.py status *", effect: allow}
   - {action: shell, resource: "python -B .opencode/skills/service-workspace/scripts/workspace_cli.py resolve-sparx *", effect: allow}
   - {action: shell, resource: "py -3 -B .opencode/skills/service-workspace/scripts/workspace_cli.py resolve-sparx *", effect: allow}
+  - {action: shell, resource: "python -B .opencode/skills/service-workspace/scripts/workspace_cli.py sparx-source *", effect: allow}
+  - {action: shell, resource: "py -3 -B .opencode/skills/service-workspace/scripts/workspace_cli.py sparx-source *", effect: allow}
   - {action: shell, resource: "python -B .opencode/skills/service-workspace/scripts/workspace_cli.py lifecycle *", effect: allow}
   - {action: shell, resource: "py -3 -B .opencode/skills/service-workspace/scripts/workspace_cli.py lifecycle *", effect: allow}
   - {action: shell, resource: "python -B .opencode/skills/service-workspace/scripts/workspace_cli.py capability-check *", effect: allow}
@@ -275,6 +278,7 @@ semantic analysis, Maven, database access, deployment, or infrastructure changes
 | Owner / existing agent | Skill | Existing implementation entry points |
 | --- | --- | --- |
 | `openapi-analyzer` | `parse-openapi` | `.opencode/skills/parse-openapi/scripts/normalize_openapi.py` |
+| `sparx-webea-capturer` | bounded WebEA capture | `.opencode/skills/parse-sparx/scripts/webea_snapshot.py` (`build`, `validate`, `prepare-generation`) |
 | `sparx-analyzer` | `parse-sparx` | `.opencode/skills/parse-sparx/scripts/resolve_target_authority.py`, `build_authoritative_endpoint_detail.py`, `extract_endpoint_detail.py`, `extract_process_sequence.py` |
 | `sparx-analyzer` | `interpret-sparx` | `.opencode/skills/interpret-sparx/scripts/slice_endpoint_detail.py`, `select_target_units.py`, `select_target_semantics.py`, `slice_sparx_context.py` |
 | `spec-analyzer` | `reconcile-service-spec` | `.opencode/skills/reconcile-service-spec/scripts/reconcile_specs.py`; use `consolidate_authoritative_specs.py` / `consolidate_emit.py` only when their input profile is actually compatible |
@@ -286,7 +290,11 @@ semantic analysis, Maven, database access, deployment, or infrastructure changes
 `scripts/` directory. Reuse compatible rendering/validation capabilities; its
 CLI is **scaffold-only** and must not be presented as a full generator, passed a
 full plan blindly, or allowed to replace functional output with skeletons.
-Do not delegate Java writing; invoke the deterministic materializer.
+Do not delegate Java writing; invoke the deterministic materializer. For
+`claro-spring-ms/1.0.1`, verify `Dockerfile`, `Jenkinsfile`, `config/` and the
+archetype-declared `libs/` JARs in both scaffold and full output (D-021).
+Use `materialize_scaffold.py --delivery-only` to complete those files in an
+existing scaffold without rewriting Java.
 
 Inspect skill instructions and script argument/input contracts before dispatch.
 Do not execute target-specific `.factory/` development helpers or fixed decision
@@ -313,10 +321,25 @@ Validate the target and resolve local paths safely: OpenAPI under
 output under `output/`. Service names may be mixed case (`dom-cpeRequest`) or
 lowercase; the workspace/output directory keeps the exact name, while Maven
 `artifact_id`/`service_name` use the lowercase-kebab technical identifier
-(`dom-cpe-request`). Resolve the Sparx path with
+(`dom-cpe-request`). Select the Sparx source independently of the HTTP contract:
+
+- **Local export:** record `inputs.sparxSource: export` and the supplied path.
+  Resolve it with
 `workspace_cli.py resolve-sparx <path>`: `input/sparx/` (also `/input/sparx/`), an explicitly selected subfolder
 and `/sparx` are all accepted and resolve to the actual export root (ambiguity
 fails, never guessed); use the printed path for every later phase. Reject missing/unsafe paths or symlink escapes.
+- **WebEA:** record `inputs.sparxSource: webea`, `inputs.webea.baseUrl` (exact model URL),
+  optional `inputs.webea.architecture`, confirmed `architectureGuid` and `serviceGuid`, and
+  `inputs.sparx: input/sparx/<service>/snapshot`. If the first `flow` reports
+  missing or stale capture, dispatch `sparx-webea-capturer` for the chosen service
+  and model, reusing confirmed GUIDs and observed WebEA links. Persist the confirmed
+  GUIDs from the verified capture, then rerun `flow`. Browser capture and OpenAPI
+  normalization can overlap when needed: the capturer owns only the snapshot and
+  one workspace writer normalizes OpenAPI. Wait for both before authority extraction.
+  Use the path printed by `workspace_cli.py
+  sparx-source <service>` as the root for authority, detail and sequence
+  extraction. No user-provided export is needed. Neither source falls back
+  to the other, and `contractMode` remains independent of `sparxSource`.
 Fingerprint OpenAPI bytes, archetype version/tree, and relevant export hierarchy
 metadata. After bounded discovery, fingerprint the selected source dependency
 closure, including embedded documents. Use sorted relative-path/SHA-256 records,
@@ -371,6 +394,17 @@ Never assume a directory's branch is current. Ambiguous authority pauses with
 the minimum source-authority question; marked historical/backup evidence remains
 traceability-only. Resolve lifecycle using explicit status or legend-backed
 evidence; unknown lifecycle is a source gap, not automatically active.
+
+Select the authoritative branch separately for each service and architecture
+from explicit user selection or source evidence. Never carry a branch choice
+forward to another project or treat a branch name as a default authority.
+Within the supplied Sparx source, review `ARQ APLICACIONES` whenever it has a
+matching branch for the target service and architecture. Also review bounded
+target-local evidence in other relevant branches, including linked documents.
+Record the branch, exact source locator and observed contribution or discrepancy.
+Keep supplemental observations separate from the selected authority; evidence
+needed to fill a functional gap or reconcile contradictory branches requires an
+explicit, source-traceable resolution before it can drive generation.
 
 Match external operations exactly; keep inactive/eliminated operations out of
 generation even when labels/routes resemble active ones. A contract operation
@@ -703,4 +737,6 @@ The deterministic materializer also writes the planned JUnit 5/Mockito tests of 
 Apply `.opencode/skills/service-workspace/code-quality-policy.md` to every service: preventive Sonar-style rules (constants for repeated literals, static imports for Mockito/JUnit in tests, single throwing call per `assertThrows` lambda, no magic numbers in tests either (named constants for any value outside the checkstyle.xml ignore list), no hardcoded secrets, sanitized errors, parameterized SQL) and a 100% coverage target (a planned test for every class and branch; unplanned items are explicit coverage gaps). Never query Sonar during generation and never claim a Sonar/JaCoCo result without real evidence. List rule risks and coverage gaps in the final report.
 
 ## Project assembly and official evidence (materializer v5)
-The materializer assembles the archetype technical files (pom, wrapper, configuration, security, logback, Checkstyle; `Dockerfile`, `Jenkinsfile` and `config/*.j2` are ALWAYS generated, no authorization needed: values without an approved source appear as `<<REQUIRED:name>>` placeholders listed in `pendingDeploymentParameters`, never invented. The planner's and final report's required outputs include `.mvn/`, `mvnw`, `mvnw.cmd`, `Dockerfile`, `Jenkinsfile`, `config/` (deployment, ExternalSecret, configmap)) and stops with `missing-parameter` when a required value is absent. Classify before asking: resolve internal conventions from the selected baseline; externalize runtime configuration only through a supported mechanism; group only indispensable unresolved inputs for the user. Never invent business values or bypass a materializer rejection. Existing `application*.properties` is never inspected or changed; only D-015's absent-file creation exception applies to `claro-spring-ms/1.0.1`. Official Maven evidence is recorded only by `validation_evidence.py` with explicit user authorization; report each tool as the evidence says and treat `stale` as not verified.
+The materializer assembles the archetype's technical files. Check `.mvn/`, `mvnw`, `mvnw.cmd`, `Dockerfile`, `Jenkinsfile`, `config/` (deployment, ExternalSecret, configmap), and development `src/main/resources/application.properties` for `claro-spring-ms/1.0.1` in scaffold and full output. Deployment and ExternalSecret retain Jinja variables for missing inputs and report them in `pendingDeploymentParameters`. Development `application.properties` stays untracked and uses environment placeholders for secrets; archetype-enabled reconciliation preserves existing values, adds missing keys and removes retired keys. Classify missing inputs before asking: resolve internal conventions from the selected baseline and group only indispensable unresolved inputs. Official Maven evidence is recorded only by `validation_evidence.py` with explicit user authorization; treat `stale` as not verified.
+
+For `claro-spring-ms/1.0.1`, verify that the runtime baseline and planned outbound client properties appear in both development `application.properties` and `config/configmap.yml.j2` (D-026). Report pipeline `configs` inputs from the assembly's `configMapInputs`; keep credentials as environment references and local defaults out of deployment.

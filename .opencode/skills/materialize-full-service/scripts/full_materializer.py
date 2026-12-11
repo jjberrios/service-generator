@@ -443,12 +443,13 @@ def _materialize_unlocked(repo: Path, service: str, supported_only: bool = False
             if path in work['rendered']:
                 raise MaterializationError('invalid-plan', f'{path}: duplicate materializer and assembler ownership')
             baseline = next((e for e in work['baselines'] if e['path'] == path), None)
-            work['rendered'][path] = {'text': item['bytes'].decode('utf-8'), 'action': baseline['action'] if baseline else 'create', 'componentType': 'project-assembly'}
+            work['rendered'][path] = {'bytes': item['bytes'], 'action': baseline['action'] if baseline else 'create', 'componentType': 'project-assembly'}
         for entry in work['baselines']:
             if entry['action'] in ('create', 'update') and entry['path'] not in assembly['files']:
                 raise MaterializationError('invalid-plan', f'{entry["path"]}: planned baseline was not assembled')
     from artifact_integrity import prepare, publish, protected, IntegrityError
-    payload = {p: item['text'].encode('utf-8') for p, item in work['rendered'].items()}
+    payload = {p: item['bytes'] if 'bytes' in item else item['text'].encode('utf-8')
+               for p, item in work['rendered'].items()}
     try:
         to_write, unchanged = prepare(out_dir, ws.dir, payload)
     except fp.ProtectedFileError as error:
@@ -459,7 +460,7 @@ def _materialize_unlocked(repo: Path, service: str, supported_only: bool = False
     rows = {r['path']: {k: v for k, v in r.items() if k != 'path'} for r in (previous_manifest or {}).get('fileInventory', [])
             if not protected(r['path']) and (out_dir / r['path']).is_file()}
     for path, item in work['rendered'].items():
-        rows[path] = {'sha256': sha(item['text'].encode('utf-8')), 'action': item['action'], 'componentType': item['componentType']}
+        rows[path] = {'sha256': sha(payload[path]), 'action': item['action'], 'componentType': item['componentType']}
     manifest = {'schemaVersion': 1, 'materializer': VERSION, 'complete': not work['unsupported'], 'service': service,
                 'inputs': {'implementationPlanSha256': sha(plan_bytes), 'serviceSpecSha256': sha((ws.dir / 'service-spec.yml').read_bytes()),
                            'archetypeFingerprint': plan['inputs']['archetype']['fingerprint'], **({'assembly': {'assembler': ap.VERSION, 'parametersSha256': assembly['report']['parametersSha256']}} if assembly else {})},
@@ -474,6 +475,7 @@ def _materialize_unlocked(repo: Path, service: str, supported_only: bool = False
     if dry_run:
         return report
     publish(out_dir, ws.dir, payload, manifest_bytes)
+    ap.apply_properties(out_dir, assembly)
     for rel, data in ((assembly or {}).get('createOnly') or {}).items():
         target = out_dir / rel
         if not target.exists():

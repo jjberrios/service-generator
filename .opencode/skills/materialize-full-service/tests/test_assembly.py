@@ -8,16 +8,19 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / 'scripts'))
+sys.path.insert(0, str(HERE.parents[1] / 'materialize-service-scaffold' / 'scripts'))
 
 import synth as fx  # noqa: E402
 import full_materializer as mz  # noqa: E402
 import assemble_project as ap  # noqa: E402
+import materialize_scaffold as scaffold  # noqa: E402
 import validation_evidence as ve  # noqa: E402
 import validate_generated_service as vg  # noqa: E402
 import test_support as ts  # noqa: E402
@@ -26,6 +29,7 @@ from test_generated_tests import Base  # noqa: E402
 TEMPLATE = fx.REPO_ROOT / fx.ARCHETYPE / 'template'
 BUILD_FILES = {'pom.xml', 'settings.xml', '.gitignore', '.gitattributes', '.mvn/wrapper/maven-wrapper.properties', 'mvnw', 'mvnw.cmd', 'src/main/resources/checkstyle.xml', 'src/main/resources/logback.xml'}
 DEPLOY_FILES = {'Dockerfile', 'Jenkinsfile', 'config/ExternalSecret.yml.j2', 'config/configmap.yml.j2', 'config/deployment.yml.j2'}
+LIBRARY_FILES = {'libs/claro-common-logger-3.6.3.jar', 'libs/claro-common-utilities-1.1.6.jar'}
 
 
 def sha(data):
@@ -45,9 +49,11 @@ class AssemblyTests(Base):
             java = {f'src/main/java/{package_path}/{fx.APPLICATION[name]}.java', f'src/main/java/{package_path}/configuration/swagger/SwaggerConfig.java',
                     f'src/main/java/{package_path}/configuration/security/SecurityConfig.java', f'src/main/java/{package_path}/security/filter/JwtRequestFilter.java',
                     f'src/main/java/{package_path}/security/service/JwtValidatorService.java', f'src/main/java/{package_path}/security/service/impl/JwtValidatorServiceImpl.java'}
-            self.assertEqual(files, BUILD_FILES | DEPLOY_FILES | java)
+            self.assertEqual(files, BUILD_FILES | DEPLOY_FILES | LIBRARY_FILES | java)
             for path in files:
                 self.assertTrue((out / path).is_file(), path)
+            for path in LIBRARY_FILES:
+                self.assertEqual((out / path).read_bytes(), (TEMPLATE / path).read_bytes(), path)
 
     def test_parameters_are_resolved_from_the_plan_and_the_workspace_values(self):
         out, _ = self.assembled('inventory-service')
@@ -66,12 +72,12 @@ class AssemblyTests(Base):
         self.assertIn('EXPOSE 8085', (out / 'Dockerfile').read_text(encoding='utf-8'))
         self.assertIn('com.acme.inventory.core.InventoryServiceApplication', (out / 'Dockerfile').read_text(encoding='utf-8'))
         self.assertIn("nombreDeCompilado: 'inventory-service'", (out / 'Jenkinsfile').read_text(encoding='utf-8'))
-        self.assertIn("nombreVault: 'vault-fixture'", (out / 'Jenkinsfile').read_text(encoding='utf-8'))
+        self.assertIn("def nombreVault = 'vault-fixture'", (out / 'Jenkinsfile').read_text(encoding='utf-8'))
 
     def test_no_unresolved_token_remains_except_the_official_wrapper_identifiers(self):
         for name in fx.SERVICES:
             out, files = self.assembled(name)
-            for path in files:
+            for path in files - LIBRARY_FILES:
                 text = (out / path).read_text(encoding='utf-8')
                 self.assertEqual(ap.unresolved(text), [], path)
             self.assertIn('__MVNW_CMD__', (out / 'mvnw.cmd').read_text(encoding='utf-8'))             # allowed wrapper identifier, untouched
@@ -103,27 +109,84 @@ class AssemblyTests(Base):
         self.assertTrue(all(not re.search(r'(password|secret)\s*=\s*"[^"$]', (out / p).read_text(encoding='utf-8'), re.I) for p in ('pom.xml', 'Dockerfile', 'Jenkinsfile')))
 
     def test_deployment_files_are_always_assembled_with_visible_placeholders(self):
-        out, files = self.assembled('billing-service', deploy=False, assembly_values={'vault_name': None, 'builder_image': None, 'k8s_namespace': None})
+        missing = dict.fromkeys(('vault_name', 'builder_image', 'runtime_image', 'container_port',
+                                 'spring_config_location', 'time_zone', 'k8s_namespace',
+                                 'container_registry', 'image_repository', 'image_tag'))
+        missing['external_secret_additional_data'] = []
+        out, files = self.assembled('billing-service', deploy=False, assembly_values=missing)
         self.assertTrue(DEPLOY_FILES <= files)
         for rel in DEPLOY_FILES | {'.mvn/wrapper/maven-wrapper.properties', 'mvnw', 'mvnw.cmd'}:
             self.assertTrue((out / rel).is_file(), rel)
-        self.assertIn('<<REQUIRED:vault_name>>', (out / 'Jenkinsfile').read_text(encoding='utf-8'))
+        jenkins = (out / 'Jenkinsfile').read_text(encoding='utf-8')
+        dockerfile = (out / 'Dockerfile').read_text(encoding='utf-8')
+        self.assertIn('env.NOMBRE_VAULT', jenkins)
+        self.assertNotIn('<<REQUIRED:', jenkins)
+        self.assertNotIn('<<REQUIRED:', dockerfile)
+        self.assertIn('EXPOSE 8080', dockerfile)
+        self.assertIn('-Dspring.config.location=/config/application.properties', dockerfile)
+        self.assertIn('-Doracle.jdbc.timezoneAsRegion=false', dockerfile)
+        deployment = (out / 'config/deployment.yml.j2').read_text(encoding='utf-8')
+        external_secret = (out / 'config/ExternalSecret.yml.j2').read_text(encoding='utf-8')
+        for template in (deployment, external_secret):
+            self.assertIn('namespace: {{ nombreVault }}-{{ ambiente }}', template)
+            self.assertNotIn('<<REQUIRED:', template)
+        self.assertIn('image: {{ configs.container_registry }}/billing-service:{{ imageTag }}', deployment)
+        self.assertNotRegex(external_secret, r'(?m)^\s+\[\]$')
         report = yaml.safe_load((self.ws('billing-service') / 'materialization-report.yml').read_bytes())
         self.assertEqual(report['assembly']['deploymentArtifacts'], 'assembled')
-        self.assertTrue({'builder_image', 'k8s_namespace', 'vault_name'} <= set(report['assembly']['pendingDeploymentParameters']))
+        pending = report['assembly']['pendingDeploymentParameters']
+        self.assertNotIn('builder_image', pending)
+        self.assertEqual(pending['vault_name']['environmentVariable'], 'NOMBRE_VAULT')
+        self.assertEqual(report['assembly']['pendingDeploymentParameters']['k8s_namespace']['jinja']['expression'],
+                         '{{ nombreVault }}-{{ ambiente }}')
 
-    def test_application_properties_is_excluded_by_policy_and_never_touched(self):
+    def test_scaffold_creates_development_properties_without_tracking_them(self):
+        archetype_path = Path(fx.ARCHETYPE)
+        archetype = yaml.safe_load((fx.REPO_ROOT / archetype_path / 'archetype.yml').read_bytes())
+        values = {'service_name': 'billing-service', 'base_package': 'org.example.billing'}
+        parameters = {'service': {'package': values['base_package']},
+                      'resolved': [{'name': key, 'value': value} for key, value in values.items()]}
+        snapshots = {path.as_posix(): 'fixture-hash' for path in (
+            scaffold.SERVICE_SPEC_PATH, scaffold.PLAN_PATH, scaffold.GENERATION_PARAMETERS_PATH, archetype_path)}
+        for database_required in (True, False):
+            with self.subTest(database_required=database_required), \
+                 patch.object(scaffold, 'resolve_archetype', return_value=archetype_path), \
+                 patch.object(scaffold, 'snapshots', return_value=snapshots):
+                files, manifest = scaffold.materialize_bytes(
+                    fx.REPO_ROOT, {}, {'databaseRequired': database_required}, parameters, archetype,
+                    {ap.EXAMPLE: {'generationStatus': 'archetype-parameterize'}})
+                properties = files[ap.EXAMPLE]
+                self.assertIn(b'security.jwt.secret-key=${JWT_SECRET_KEY:', properties)
+                self.assertEqual(b'app.datasource.schema=BURO_CST_CORE' in properties, database_required)
+                self.assertEqual(b'spring.autoconfigure.exclude=' in properties, not database_required)
+                self.assertNotIn(ap.EXAMPLE, {item['path'] for item in manifest['generatedFiles']})
+
+    def test_oracle_configmap_externalizes_credentials_and_has_no_jwt_fallback(self):
+        out, _ = self.assembled('billing-service')
+        configmap = (out / 'config/configmap.yml.j2').read_text(encoding='utf-8')
+        development = (out / ap.EXAMPLE).read_text(encoding='utf-8')
+        properties = lambda text: dict(re.findall(r'(?m)^([\w.-]+)=(.*)$', text))
+        self.assertEqual(set(properties(configmap)), set(properties(development)))
+        self.assertIn('spring.datasource.url={{configs.datasource_url}}', configmap)
+        self.assertIn('spring.datasource.password=${DB_PASSWORD}', configmap)
+        self.assertIn('app.datasource.schema=BURO_CST_CORE', configmap)
+        self.assertIn('security.jwt.secret-key=${JWT_SECRET_KEY}\n', configmap)
+
+    def test_application_properties_is_reconciled_keeping_existing_values_and_untracked(self):
         out = self.repo / 'output' / 'billing-service'
         target = out / 'src/main/resources/application.properties'
         target.parent.mkdir(parents=True)
-        target.write_bytes(b'local=environment\n')
+        target.write_bytes(b'local=environment\nsecurity.jwt.roles-claim=X\n')
         fx.ready_service(self.repo, 'billing-service')
         mz.materialize(self.repo, 'billing-service')
-        self.assertEqual(target.read_bytes(), b'local=environment\n')
+        text = target.read_text(encoding='utf-8')
+        self.assertIn('local=environment', text)
+        self.assertNotIn('security.jwt.roles-claim', text)
+        self.assertIn('spring.application.name=', text)
         manifest = yaml.safe_load((out / '.generation-manifest.yml').read_bytes())
         self.assertNotIn('src/main/resources/application.properties', [r['path'] for r in manifest['fileInventory']])
         report = yaml.safe_load((self.ws('billing-service') / 'materialization-report.yml').read_bytes())
-        self.assertEqual(report['assembly']['applicationProperties']['status'], 'create-only-when-absent')
+        self.assertEqual(report['assembly']['applicationProperties']['status'], 'create-when-absent-reconcile-when-present')
         self.assertIn('environment-only', report['assembly']['applicationProperties']['note'])
 
     def test_a_new_project_gets_an_untracked_application_properties_without_server_port(self):

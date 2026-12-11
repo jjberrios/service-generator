@@ -148,3 +148,7 @@ generic plan-driven backend: the Sparx specialist writes the closed, evidenced I
 `service-spec.yml`, `rest_orchestration_ir_plan.py` plans it and the FULL materializer
 dispatches by plan shape. See
 `.opencode/skills/materialize-full-service/docs/rest-orchestration-ir.md`.
+
+## Sparx source
+
+`inputs.sparxSource` is `export` or `webea` (explicit, never defaulted). With `webea`, `inputs.sparx` must be `input/sparx/<service>/snapshot` containing `manifest.json`. The snapshot can be indexed for review with `index_sparx.py --webea`; `flow` explicitly blocks WebEA generation until target authority and semantic extraction support this source.

@@ -94,9 +94,7 @@ def required_properties(plan: dict) -> dict:
         if item['cache']:
             rows.append({'key': f'{prefix}.refresh-cache-ms', 'integration': name, 'note': 'optional; milliseconds; Sparx propRefreshCache', 'suggestedValue': item['cache']['refreshMs']})
     rows.append({'key': 'JWT_SECRET_KEY', 'integration': None, 'note': 'environment variable consumed by security.jwt.secret-key', 'suggestedValue': None})
-    for key in ('DB_URL', 'DB_USERNAME', 'DB_PASSWORD'):
-        rows.append({'key': key, 'integration': None, 'note': 'archetype baseline datasource variable (spring-boot-starter-data-jpa is a mandatory baseline dependency, D-011/D-012); this service performs no persistence', 'suggestedValue': None})
-    return {'schemaVersion': 1, 'note': 'The generator never writes application*.properties values for these keys; define them in the environment or in your local configuration.', 'properties': rows}
+    return {'schemaVersion': 1, 'note': 'Supply values through the generated environment references in development or through the pipeline configs in deployment.', 'properties': rows}
 
 
 def render_project(plan: dict, repo: Path, ws_dir: Path, out_dir: Path, ap) -> tuple:
@@ -110,7 +108,7 @@ def render_project(plan: dict, repo: Path, ws_dir: Path, out_dir: Path, ap) -> t
     for path, item in assembly['files'].items():
         if path in java:
             raise rd.Unsupported(f'{path}: duplicate materializer and assembler ownership')
-        java[path] = ('project-assembly', item['bytes'].decode('utf-8'))
+        java[path] = ('project-assembly', item['bytes'])
     return java, assembly
 
 
@@ -260,14 +258,16 @@ def _materialize_checked(repo: Path, service: str, dry_run: bool = False) -> dic
         raise fm.MaterializationError('invalid-plan', f'cannot render the plan ({type(error).__name__}: {error})') from error
     rendered = {p: v for p, v in rendered.items() if not fp.is_excluded(p)}
     from artifact_integrity import prepare, publish, IntegrityError
-    payload = {p: text.encode('utf-8') for p, (_, text) in rendered.items()}
+    payload = {p: content.encode('utf-8') if isinstance(content, str) else content
+               for p, (_, content) in rendered.items()}
     try:
         to_write, unchanged = prepare(out_dir, ws.dir, payload, reject_obsolete=True)
     except fp.ProtectedFileError as error:
         raise fm.MaterializationError('protected-files', str(error), getattr(error, 'details', {})) from error
     except IntegrityError as error:
         raise fm.MaterializationError('invalid-plan', str(error)) from error
-    rows = {p: {'sha256': fm.sha(text.encode('utf-8')), 'action': 'create', 'componentType': ct} for p, (ct, text) in rendered.items()}
+    rows = {p: {'sha256': fm.sha(payload[p]), 'action': 'create', 'componentType': ct}
+            for p, (ct, _) in rendered.items()}
     omitted = list(plan.get('omittedBehavior', []))
     manifest = {'schemaVersion': 1, 'materializer': VERSION, 'complete': True, 'service': service,
                 'inputs': {'implementationPlanSha256': fm.sha(plan_bytes), 'serviceSpecSha256': fm.sha((ws.dir / 'service-spec.yml').read_bytes()),
@@ -285,6 +285,7 @@ def _materialize_checked(repo: Path, service: str, dry_run: bool = False) -> dic
     if dry_run:
         return report
     publish(out_dir, ws.dir, payload, manifest_bytes)
+    __import__('assemble_project').apply_properties(out_dir, assembly)
     for rel, data in (assembly.get('createOnly') or {}).items():
         target = out_dir / rel
         if not target.exists():

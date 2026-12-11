@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from build_implementation_plan import PlanError
+import sandbox_paths
 
 
 ROOT = Path.cwd().resolve()
@@ -30,7 +31,7 @@ ENVIRONMENT_PARAMETERS = {
     "vault_secret_path", "vault_secret_store_kind", "vault_secret_store_name",
 }
 SPECIFIC_ARTIFACT_PARAMETERS = {
-    "application_log_level", "corporate_logger_level", "http_log_level", "jwt_roles_claim", "root_log_level",
+    "application_log_level", "corporate_logger_level", "http_log_level", "root_log_level",
 }
 MAVEN_BUILD_PARAMETERS = {
     "group_id", "project_version", "corporate_release_repository_id", "corporate_release_repository_url",
@@ -53,8 +54,7 @@ def yaml_module() -> Any:
 
 
 def load_yaml(path: Path, yaml: Any) -> tuple[Any, bytes]:
-    resolved = path.resolve()
-    if path.is_symlink() or not path.is_file() or not resolved.is_relative_to(ROOT):
+    if path.is_symlink() or not path.is_file() or not sandbox_paths.contained(path, ROOT):
         raise ResolutionError(f"Missing or unsafe input: {path.as_posix()}")
     data = path.read_bytes()
     try:

@@ -34,6 +34,10 @@
     { "action": "edit", "resource": "*.env", "effect": "deny" },
     { "action": "edit", "resource": "*.env.*", "effect": "deny" },
     { "action": "edit", "resource": "*application*.properties", "effect": "deny" },
-    { "action": "edit", "resource": "*sod-customerbillstatus-Feature-300864@ce39ca969d3*application.properties", "effect": "allow" }
+    { "action": "edit", "resource": "*sod-customerbillstatus-Feature-300864@ce39ca969d3*application.properties", "effect": "allow" },
+    { "action": "read", "resource": "archetypes/*application*.properties", "effect": "allow" },
+    { "action": "edit", "resource": "archetypes/*application*.properties", "effect": "allow" },
+    { "action": "read", "resource": "output/*application*.properties", "effect": "allow" },
+    { "action": "edit", "resource": "output/*application*.properties", "effect": "allow" }
   ]
 }

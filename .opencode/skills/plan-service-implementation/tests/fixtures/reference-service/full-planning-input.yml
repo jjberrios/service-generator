@@ -54,7 +54,6 @@ technical:
   http_log_level: INFO
   root_log_level: INFO
   log_time_zone: UTC
-  jwt_roles_claim: roles
   explanation: Persistence technology is inherited from the archetype (D-011). The runtime is Spring MVC, with WebFlux test-scope only for WebTestClient support. UTC applies only to log rendering.
 boundaries:
   java_generated_now: false

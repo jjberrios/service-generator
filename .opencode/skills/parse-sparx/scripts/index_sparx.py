@@ -768,11 +768,13 @@ class SparxPageParser(HTMLParser):
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Deterministically index a Sparx Enterprise Architect HTML export."
+        description="Deterministically index a Sparx HTML export or a WebEA snapshot."
     )
     parser.add_argument("input", type=Path, help="Sparx HTML export directory under input/sparx/")
     parser.add_argument("output", type=Path, help="YAML index file under .factory/")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--webea", action="store_true", help="Index a manifested WebEA snapshot.")
+    mode.add_argument(
         "--target-audit",
         type=Path,
         help="Index only the exact page set in an approved parser-gap audit artifact under .factory/.",
@@ -1552,13 +1554,13 @@ def object_metadata(parser: SparxPageParser, properties: list[dict[str, Any]]) -
     heading_name = next((item["text"] for item in parser.headings if item["level"] == 1), None)
     element_type = property_value(properties, {"type", "element type"}) or inferred_type
     element_type_evidence = next(
-        (item["evidenceId"] for item in properties
+        (item.get("evidenceId") for item in properties
          if clean_text(str(item.get("name") or "")).casefold().replace("_", " ") in {"type", "element type"}
          and item.get("value")),
         None,
     )
     stereotype_evidence = next(
-        (item["evidenceId"] for item in properties
+        (item.get("evidenceId") for item in properties
          if clean_text(str(item.get("name") or "")).casefold() == "stereotype" and item.get("value")),
         None,
     )
@@ -2611,14 +2613,21 @@ def main() -> int:
             or output.suffix.casefold() not in {".yml", ".yaml"}
         ):
             raise IndexingFailure("Stage 1 output must use a .yml or .yaml suffix.")
-        if arguments.target_audit is not None:
+        if arguments.target_audit is not None or arguments.webea:
             global_index = (factory_root / "sparx-index.yml").resolve()
             if output == global_index or output.name.casefold() == "sparx-index.yml":
                 raise IndexingFailure("Targeted indexing must not replace the global sparx-index.yml.")
 
         yaml_module = load_yaml_module()
         issues = IssueCollector(source_root.relative_to(repository_root).as_posix())
-        if arguments.target_audit is not None:
+        if arguments.webea:
+            from webea_index import build_webea_index
+
+            try:
+                index = build_webea_index(source_root, repository_root, evidence_page_key, evidence_id)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise IndexingFailure(f"Invalid WebEA snapshot: {exc}") from exc
+        elif arguments.target_audit is not None:
             index = build_target_index(
                 source_root, repository_root, arguments.target_audit, issues, yaml_module
             )

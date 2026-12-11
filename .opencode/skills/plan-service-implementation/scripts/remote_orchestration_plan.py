@@ -21,7 +21,7 @@ import build_implementation_plan as planner_base  # noqa: E402
 import remote_orchestration_materializer as rom  # noqa: E402
 import workspace as wsm  # noqa: E402
 
-VALUES = {'application_log_level': 'INFO', 'corporate_logger_level': 'INFO', 'http_log_level': 'INFO', 'root_log_level': 'INFO', 'log_time_zone': 'UTC', 'jwt_roles_claim': 'roles',
+VALUES = {'application_log_level': 'INFO', 'corporate_logger_level': 'INFO', 'http_log_level': 'INFO', 'root_log_level': 'INFO', 'log_time_zone': 'UTC',
           'java_version': '21', 'spring_boot_version': '3.4.1'}
 
 

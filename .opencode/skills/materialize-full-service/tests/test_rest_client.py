@@ -80,7 +80,7 @@ def planning_input():
     return {'version': 1, 'mode': 'full', 'variant': 'rest-client-v1',
             'target': {'service': 'things-service', 'base_package': 'com.claro.things.service.support', 'group_id': 'com.claro.things.service.support', 'project_version': '1.0.0-SNAPSHOT',
                        'output_directory': 'output/things-service', 'archetype': ARCH},
-            'technical': {'application_log_level': 'INFO', 'corporate_logger_level': 'INFO', 'http_log_level': 'INFO', 'root_log_level': 'INFO', 'log_time_zone': 'UTC', 'jwt_roles_claim': 'roles',
+            'technical': {'application_log_level': 'INFO', 'corporate_logger_level': 'INFO', 'http_log_level': 'INFO', 'root_log_level': 'INFO', 'log_time_zone': 'UTC',
                           'header_roles': {'transactionId': 'x-correlation-id', 'userId': 'x-user-id', 'applicationName': 'x-app-id'}}}
 
 

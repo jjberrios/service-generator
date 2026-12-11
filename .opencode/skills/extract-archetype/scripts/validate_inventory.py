@@ -56,6 +56,12 @@ def validate(target):
             files[path.relative_to(target / 'template').as_posix()] = path
     if set(files) != set(declared):
         issues.append('inventory mismatch: ' + repr(sorted(set(files) ^ set(declared))))
+    import hashlib
+    libraries = {item['path']: item['sha256']
+                 for item in (manifest.get('delivery') or {}).get('bundled_libraries', [])}
+    for name, digest in libraries.items():
+        if name not in files or hashlib.sha256(files[name].read_bytes()).hexdigest() != digest:
+            issues.append('bundled library mismatch: ' + name)
     usage = {}
     for name, path in files.items():
         if protected(path):
@@ -65,7 +71,8 @@ def validate(target):
         if any(parent.is_symlink() for parent in path.parents):
             continue
         pattern = r'__([A-Z][A-Z0-9_]*?)__' if legacy else r'@@([A-Z][A-Z0-9_]*)@@'
-        for token in set(re.findall(pattern, name + '\n' + path.read_text(encoding='utf-8'))):
+        content = '' if name in libraries else path.read_text(encoding='utf-8')
+        for token in set(re.findall(pattern, name + '\n' + content)):
             if legacy and name in {'mvnw', 'mvnw.cmd'} and token in {'MVNW_CMD', 'MVNW_ERROR', 'MVNW_ARG0_NAME'}:
                 continue  # Maven Wrapper's own identifiers, not archetype parameters.
             usage.setdefault(token, set()).add(name)

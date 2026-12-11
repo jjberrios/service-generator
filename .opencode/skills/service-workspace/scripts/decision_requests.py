@@ -16,6 +16,7 @@ import workspace as wsm
 CLASSES = ('agent-technical', 'analysis-required', 'human-functional', 'explicit-authorization')
 ID = re.compile(r'^[a-z][a-z0-9-]{0,79}$')
 REQUEST_ID = re.compile(r'^request-[a-f0-9]{64}$')
+MAX_DECISIONS = 100
 
 
 def fields(value, required, optional=()):
@@ -34,7 +35,7 @@ def validate(proposal, context, repo, *, check_files=True):
     if type(proposal['schemaVersion']) is not int or proposal['schemaVersion'] not in (1, 2) or proposal['purpose'] != context['purpose']:
         raise DecisionError('invalid-decision-version-or-purpose')
     decisions = proposal['decisions']
-    if not isinstance(decisions, list) or not decisions or len(decisions) > 100:
+    if not isinstance(decisions, list) or not decisions or len(decisions) > MAX_DECISIONS:
         raise DecisionError('invalid-decision-group')
     keys = set()
     known = {f['fingerprint'] for f in context['findings']}

@@ -463,3 +463,21 @@ Do not repeat exploratory page-by-page searches when deterministic endpoint-deta
 
 `extract_process_sequence.py --authority … --source-root … --output .factory/sparx-authoritative-sequence-flow.yml` reads only the
 start/end/error/activity pages of the authoritative operations and resolves SequenceFlow directions structurally.
+
+## WebEA snapshot (alternative source)
+
+See `.opencode/agents/sparx-webea-capturer.md` and `scripts/webea_snapshot.py`
+(`build`, `validate`, `refresh-plan`). To produce a separate structural index:
+
+```text
+python -B .opencode/skills/parse-sparx/scripts/index_sparx.py input/sparx/<service>/snapshot .factory/services/<service>/webea-index.yml --webea
+```
+
+The index remains available for evidence review, including legacy captures.
+For generation, the capturer records observed containment, relationships and
+attachment evidence and runs `webea_snapshot.py prepare-generation <snapshot-dir>`.
+This produces a local view tied to the captured bytes; it is not a user-supplied
+HTML export. Run `workspace_cli.py sparx-source <service>` to get the verified
+source root for the same authority, detail, attachment and sequence scripts used
+with a local export. Use only the selected source. Missing capture evidence,
+unresolved ownership and unavailable documents block the dependent stages.

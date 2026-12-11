@@ -149,7 +149,8 @@ def render(repo, ws, plan):
         if path in payload:
             raise Failure('invalid-plan', f'{path}: duplicate generator and assembler ownership')
         payload[path] = content.encode('utf-8')
-    add_property_placeholders(assembly, plan['restOrchestration'])
+    if 'runtime_configmap_properties' not in assembly['report']['markerParameters']:
+        add_property_placeholders(assembly, plan['restOrchestration'])
     return out_dir, assembly, payload, cov, gaps
 
 
@@ -169,14 +170,16 @@ def add_property_placeholders(assembly, ir):
 def external_configuration(ir, assembly):
     """Report rows of every value the deployment must supply (names and placeholders only, never values)."""
     created = ap.EXAMPLE in (assembly.get('createOnly') or {})
+    mirrored = 'runtime_configmap_properties' in assembly['report']['markerParameters']
     status = ('placeholder-in-created-application.properties' if created else
+              'missing-properties-added; existing-values-preserved' if mirrored else
               'not-written: application.properties exists and is never read or modified (D-015); provide it in the environment configuration')
     dependencies = [f'orchestration.dependencies.{gj.re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", d["id"]).lower()}.base-url (dependency {d["service"]})' for d in ir['dependencies']]
     if gj.uses_sql(ir) or gj.uses_select(ir):
         dependencies.append('spring.datasource.url / username / password (database of the IR sql-insert/sql-select steps; D-011 baseline datasource)')
     properties = [{'name': p['name'], 'property': p['property'], 'placeholder': gj.placeholder(p), 'env': p['env'], 'required': p['required'],
                    'evidence': p['evidence'], 'applicationProperties': status} for p in ir.get('externalProperties') or []]
-    out = {'required': dependencies, 'note': 'runtime values are external prerequisites; they are never read from or written to an existing application*.properties by the generator'}
+    out = {'required': dependencies, 'note': 'Runtime values are supplied externally; generated configuration contains placeholders.'}
     if properties:
         out['properties'] = properties
         out['documentation'] = gj.EXTERNAL_DOC
@@ -228,6 +231,7 @@ def _materialize_checked(repo, service, dry_run=False):
     if dry_run:
         return report
     publish(out_dir, ws.dir, payload, manifest_bytes)
+    ap.apply_properties(out_dir, assembly)
     for rel, data in (assembly.get('createOnly') or {}).items():
         if not (out_dir / rel).exists():
             write_atomic(out_dir / rel, data)

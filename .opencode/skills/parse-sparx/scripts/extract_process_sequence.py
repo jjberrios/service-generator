@@ -24,9 +24,10 @@ import index_sparx as ix  # noqa: E402
 import sandbox_paths as sp  # noqa: E402
 
 FLOW_ROW = re.compile(r"^(?P<name>.*?)\s+(?P<ntype>\S+)\s+[«<]+(?P<conn>[^»>]+)[»>]+\s*$")
+FLOW_ROLES = {"startEvent", "endEvent", "intermediateEvent", "activity", "gateway"}
 
 
-def read_flow_page(page: str, repo: Path, root: Path) -> dict[str, Any]:
+def read_flow_page(page: str, repo: Path, root: Path, web_source: bool = False) -> dict[str, Any]:
     absolute = (root / page).resolve()
     rel = absolute.relative_to(root.resolve()).as_posix()
     issues = ix.IssueCollector()
@@ -35,6 +36,12 @@ def read_flow_page(page: str, repo: Path, root: Path) -> dict[str, Any]:
     flows: list[dict[str, Any]] = []
     for table_index, table in enumerate(parser.tables):
         rows = [[ix.clean_text(str(c.get("text", ""))) for c in row] for row in table.rows]
+        if web_source:
+            if rows and rows[0] == ["WebEA SequenceFlow target GUID", "Direction", "Label"]:
+                for guid, direction, label in rows[1:]:
+                    flows.append({"targetGuid": guid, "direction": direction, "label": label,
+                                  "tableOrdinal": table_index, "evidenceId": ix.evidence_id(key, "flow", len(flows))})
+            continue
         if not rows or len(rows[0]) < 2 or ix.clean_text(rows[0][0]).casefold() not in {"element", "elemento"}:
             continue
         for row in rows[1:]:
@@ -47,8 +54,9 @@ def read_flow_page(page: str, repo: Path, root: Path) -> dict[str, Any]:
 
 
 def orient(op: dict[str, Any], pages: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    nodes = {e["page"]: e for e in op["elements"] if e["role"] in {"startEvent", "endEvent", "intermediateEvent", "activity"}}
+    nodes = {e["page"]: e for e in op["elements"] if e["role"] in FLOW_ROLES}
     by_name: dict[str, list[dict[str, Any]]] = {}
+    by_guid = {e["guid"]: e for e in nodes.values()}
     for e in nodes.values():
         by_name.setdefault(e["name"], []).append(e)
     edges: dict[tuple[str, str], dict[str, Any]] = {}
@@ -63,6 +71,15 @@ def orient(op: dict[str, Any], pages: dict[str, dict[str, Any]]) -> dict[str, An
         if not record:
             continue
         for flow in record["flows"]:
+            if "targetGuid" in flow:
+                other = by_guid.get(flow["targetGuid"])
+                direction = flow["direction"].casefold()
+                if not other or direction not in ("incoming", "outgoing"):
+                    ambiguous.append({"page": page, "flow": flow, "candidates": [other["page"]] if other else []})
+                else:
+                    src, dst = (page, other["page"]) if direction == "outgoing" else (other["page"], page)
+                    add(src, dst, flow["label"], flow["evidenceId"], "webea-explicit-direction")
+                continue
             candidates = by_name.get(flow["neighborName"], [])
             if flow["neighborType"] == "NodoDeObjeto" or len(candidates) != 1:
                 ambiguous.append({"page": page, "flow": flow, "candidates": [c["page"] for c in candidates]})
@@ -116,6 +133,11 @@ def main() -> int:
     repo = Path.cwd().resolve()
     root = (repo / args.source_root).resolve()
     authority = yaml.safe_load(args.authority.read_bytes())
+    web_source = "webea.json" in (authority.get("hierarchySources") or {}).get("tocFiles", {})
+    if web_source:
+        import resolve_target_authority as ra
+        if ra.load_toc(root / "js/data")[2] != authority["hierarchySources"]["tocFiles"]:
+            raise SystemExit("WebEA sequence source differs from the authority capture")
     branch = next(b for b in authority["branches"] if b["branchRootId"] == authority["selection"]["authoritativeBranchRootId"])
     inactive = {(d["method"], d["path"]) for d in branch["reviewedLifecycleDecisions"] if d.get("disposition") == "inactive"}
     out_ops = []
@@ -124,8 +146,8 @@ def main() -> int:
             continue
         pages: dict[str, dict[str, Any]] = {}
         for e in op["elements"]:
-            if e["role"] in {"startEvent", "endEvent", "intermediateEvent", "activity"}:
-                pages[e["page"]] = read_flow_page(e["page"], repo, root)
+            if e["role"] in FLOW_ROLES:
+                pages[e["page"]] = read_flow_page(e["page"], repo, root, web_source)
         result = orient(op, pages)
         out_ops.append({"method": op["method"], "path": op["path"], "pagesRead": {p: {"sha256": r["sha256"], "flowRows": len(r["flows"])} for p, r in sorted(pages.items())},
                         **result})

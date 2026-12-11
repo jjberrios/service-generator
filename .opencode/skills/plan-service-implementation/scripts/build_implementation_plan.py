@@ -274,6 +274,18 @@ def parameter_value(parameter: dict[str, Any], service: dict[str, Any], archetyp
         return technical_identifier(svc["name"]), ".factory/service-spec.yml#/service/name (valid lowercase-kebab artifact identifier)", None
     if name == "application_class" and svc.get("name"):
         return pascal(str(svc["name"])) + "Application", ".factory/service-spec.yml#/service/name (deterministic UpperCamelCase + Application)", None
+    if name in {"base_package", "base_package_path"} and svc.get("name"):
+        rule = archetype.get("package_naming") or {}
+        normalization = rule.get("service_identity_normalization") or {}
+        if (rule.get("corporate_namespace") and rule.get("technical_suffix")
+                and normalization.get("lowercase") is True
+                and normalization.get("hyphen_separator") == "dot-separated-package-segments"
+                and rule.get("base_package_path_rule") == "replace-dots-with-slashes"):
+            identity = technical_identifier(svc["name"]).replace("-", ".")
+            package = f"{rule['corporate_namespace']}.{identity}.{rule['technical_suffix']}"
+            if all(re.fullmatch(r"[a-z][a-z0-9]*", part) for part in package.split(".")):
+                value = package if name == "base_package" else package.replace(".", "/")
+                return value, "archetype.yml#/package_naming", None
     quality = archetype.get("quality") or {}
     if name == "jacoco_exclusions":
         defaults = (quality.get("jacoco") or {}).get("default_exclusions", [])
@@ -357,9 +369,18 @@ def plan(root: Path, yaml: Any) -> dict[str, Any]:
             parameter_by_path.setdefault(str(affected), []).append(str(parameter.get("name")))
     copies, parameterized = [], []
     needed_parameter_names: set[str] = set()
+    delivery = archetype.get("delivery") or {}
+    delivery_files = set()
+    if delivery.get("include_in_scaffold"):
+        delivery_files.update(str(path) for path in (delivery.get("kubernetes") or {}).get("artifacts", []))
+        delivery_files.update("template/" + item["path"] for item in delivery.get("bundled_libraries", []))
+        if (delivery.get("docker") or {}).get("included"):
+            delivery_files.add("template/Dockerfile")
+        if delivery.get("jenkins"):
+            delivery_files.add("template/Jenkinsfile")
     for record in manifest:
         source_path = str(record.get("path") or "")
-        if source_path not in SCAFFOLD_ARTIFACTS:
+        if source_path not in SCAFFOLD_ARTIFACTS or source_path in delivery_files:
             continue
         target_path = source_path.removeprefix("template/")
         is_parameterized = record.get("classification") == "parameterized"
@@ -484,6 +505,9 @@ def plan(root: Path, yaml: Any) -> dict[str, Any]:
         },
         "parameters": {"resolved": [item for item in parameter_results if item["status"] == "resolved"],
                        "unresolved": [item for item in parameter_results if item["status"] == "unresolved"]},
+        "requiredDeliveryFiles": sorted(path.removeprefix("template/") for path in delivery_files),
+        "databaseRequired": bool((service.get("behavior") or {}).get("persistence")
+                                 or any((operation.get("behavior") or {}).get("persistence") for operation in active)),
         "files": {"generate": generated + tests, "archetypeCopy": copies,
                   "archetypeParameterize": parameterized, "omitUnresolved": omitted},
         "statistics": {"activeOperations": len(active), "models": len(models),

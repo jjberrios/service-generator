@@ -438,12 +438,18 @@ def validate(root: Path, yaml: Any) -> dict[str, Any]:
         errors: list[dict[str, str]] = []
         warnings: list[dict[str, str]] = []
 
-        actual_files = {item.relative_to(output).as_posix(): item for item in output.rglob("*") if item.is_file()}
+        application_properties = "src/main/resources/application.properties"
+        application_properties_present = (output / application_properties).is_file()
+        actual_files = {item.relative_to(output).as_posix(): item for item in output.rglob("*")
+                        if item.is_file() and item.relative_to(output).as_posix() != application_properties}
         actual_paths = set(actual_files)
         generated_manifest_paths = {str(item.get("path")) for item in manifest.get("generatedFiles") or []}
         authorized_groups = (plan.get("files") or {})
         plan_generated_paths = {str(item.get("path")) for key in ("generate", "archetypeCopy", "archetypeParameterize")
                                 for item in (authorized_groups.get(key) or [])}
+        application_properties_required = application_properties in plan_generated_paths
+        plan_generated_paths.discard(application_properties)
+        plan_generated_paths.update(plan.get("requiredDeliveryFiles") or [])
         planned_omit_entries = authorized_groups.get("omitUnresolved") or []
         planned_omitted_paths = {str(item.get("path")) for item in planned_omit_entries}
         manifest_omitted_paths = {str(item.get("path")) for item in manifest.get("omittedFiles") or []}
@@ -456,6 +462,8 @@ def validate(root: Path, yaml: Any) -> dict[str, Any]:
             errors.append({"check": "omitted-inventory", "message": "Manifest omittedFiles do not match implementation-plan omitUnresolved."})
         omitted_present = []
         for raw in planned_omitted_paths:
+            if raw == application_properties:
+                continue
             candidate_pattern = str(output / raw.replace("\\", "/"))
             if any(Path(match).exists() for match in __import__("glob").glob(candidate_pattern, recursive=True)):
                 omitted_present.append(raw)
@@ -561,12 +569,11 @@ def validate(root: Path, yaml: Any) -> dict[str, Any]:
                                       "distributionType": wrapper_properties.get("distributionType"),
                                       "distributionUrl": wrapper_properties.get("distributionUrl")},
             "checkstylePresent": "src/main/resources/checkstyle.xml" in output_paths,
-            "applicationProperties": {"present": "src/main/resources/application.properties" in output_paths,
-                                      "expectedOmittedParameters": ["jwt_roles_claim"]},
+            "applicationProperties": {"present": application_properties_present,
+                                      "required": application_properties_required},
             "logback": {"present": "src/main/resources/logback.xml" in output_paths,
                         "expectedOmittedParameters": ["application_log_level", "corporate_logger_level", "http_log_level", "log_time_zone", "root_log_level"]},
-            "deploymentFilesAbsent": all(name not in output_paths for name in (
-                "Dockerfile", "config/deployment.yml.j2", "config/ExternalSecret.yml.j2", "config/configmap.yml.j2")),
+            "requiredDeliveryFilesPresent": set(plan.get("requiredDeliveryFiles") or []) <= output_paths,
         }
         if config_errors or config["pomXml"] != "valid XML" or config["settingsXml"] != "valid XML":
             config["status"] = "failed"
@@ -582,16 +589,19 @@ def validate(root: Path, yaml: Any) -> dict[str, Any]:
                 or "apache-maven/3.9.12/" not in str(wrapper_properties.get("distributionUrl"))):
             config["status"] = "failed"
             errors.append({"check": "maven-wrapper", "message": "Wrapper files or wrapper.properties do not match the approved archetype baseline."})
-        if not all(config[key] for key in ("wrapperFilesPresent", "checkstylePresent", "deploymentFilesAbsent")):
+        if not all(config[key] for key in ("wrapperFilesPresent", "checkstylePresent", "requiredDeliveryFilesPresent")):
             config["status"] = "failed"
-            errors.append({"check": "configuration-files", "message": "Expected wrapper/checkstyle files or omission of deployment artifacts is inconsistent."})
-        for omission_key in ("applicationProperties", "logback"):
-            expected = set(config[omission_key]["expectedOmittedParameters"])
+            errors.append({"check": "configuration-files", "message": "Expected wrapper, Checkstyle or delivery files are missing."})
+        if application_properties_required and not application_properties_present:
+            config["status"] = "failed"
+            errors.append({"check": "configuration-files", "message": "Planned development application.properties is missing."})
+        if "src/main/resources/logback.xml" in planned_omitted_paths:
+            expected = set(config["logback"]["expectedOmittedParameters"])
             manifest_omission = next((item for item in manifest.get("omittedFiles") or []
-                                      if item.get("path") == ("src/main/resources/application.properties" if omission_key == "applicationProperties" else "src/main/resources/logback.xml")), None)
-            if config[omission_key]["present"] or not manifest_omission or not expected.issubset(set(manifest_omission.get("missingParameters") or [])):
+                                      if item.get("path") == "src/main/resources/logback.xml"), {})
+            if config["logback"]["present"] or not expected.issubset(set(manifest_omission.get("missingParameters") or [])):
                 config["status"] = "failed"
-                errors.append({"check": "omitted-runtime-configuration", "message": f"{omission_key} omission or its parameter reasons are inconsistent."})
+                errors.append({"check": "omitted-runtime-configuration", "message": "Logback omission or its parameter reasons are inconsistent."})
 
         build = build_report.get("build") or {}
         build_readiness = build_report.get("readiness") or {}

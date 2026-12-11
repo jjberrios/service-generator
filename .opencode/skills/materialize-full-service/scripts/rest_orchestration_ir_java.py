@@ -1648,16 +1648,23 @@ def client_config(ir):
     params, puts = [], []
     for dep in ir['dependencies']:
         kebab = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '-', dep['id']).lower()
-        params += [f'            @Value("${{orchestration.dependencies.{kebab}.base-url}}") String {dep["id"]}BaseUrl',
-                   f'            @Value("${{orchestration.dependencies.{kebab}.timeout-ms:5000}}") int {dep["id"]}TimeoutMs']
-        puts.append(f'        gateways.put({jstr(dep["id"])}, gateway({jstr(dep["service"])}, {dep["id"]}BaseUrl, {dep["id"]}TimeoutMs));')
+        prefix = f'orchestration.dependencies.{kebab}'
+        legacy = '${' + prefix + '.timeout-ms:5000}'
+        dep_id = dep['id']
+        params += [f'            @Value("${{{prefix}.base-url}}") String {dep_id}BaseUrl',
+                   f'            @Value("${{{prefix}.connect-timeout-ms:{legacy}}}") int {dep_id}ConnectTimeoutMs',
+                   f'            @Value("${{{prefix}.read-timeout-ms:{legacy}}}") int {dep_id}ReadTimeoutMs']
+        puts.append(f'        gateways.put({jstr(dep_id)}, gateway({jstr(dep["service"])}, {dep_id}BaseUrl, {dep_id}ConnectTimeoutMs, {dep_id}ReadTimeoutMs));')
     signature = '    public RemoteGateways remoteGateways(\n' + ',\n'.join(params) + ') {' if params else '    public RemoteGateways remoteGateways() {'
     return '\n'.join(['/** HTTP clients of the dependencies: base URLs (mandatory) and timeouts are external configuration, never documentation values. */',
                       '@Configuration', 'public class ClientConfig {', '    @Bean', signature,
                       '        Map<String, RemoteGateway> gateways = new LinkedHashMap<>();', *puts, '        return new RemoteGateways(gateways);', '    }', '',
-                      '    private static RemoteGateway gateway(String service, String baseUrl, int timeoutMs) {',
+                      '    private static RemoteGateway gateway(String service, String baseUrl, int connectTimeoutMs, int readTimeoutMs) {',
+                      '        if (connectTimeoutMs <= 0 || readTimeoutMs <= 0) {',
+                      '            throw new IllegalArgumentException("Connect and read timeouts must be positive for " + service);',
+                      '        }',
                       '        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();',
-                      '        factory.setConnectTimeout(timeoutMs);', '        factory.setReadTimeout(timeoutMs);',
+                      '        factory.setConnectTimeout(connectTimeoutMs);', '        factory.setReadTimeout(readTimeoutMs);',
                       '        return new RemoteGateway(RestClient.builder().baseUrl(baseUrl).requestFactory(factory).build(), service);', '    }', '}'])
 
 
@@ -1687,20 +1694,20 @@ def external_configuration_doc(plan):
     """EXTERNAL-CONFIGURATION.md: every value the deployment must provide (no values, only names, placeholders and evidence)."""
     ir = plan['restOrchestration']
     lines = [f'# External configuration of {plan["service"]["name"]}', '',
-             'Generated from the REST-orchestration IR of the service specification. Runtime values are deployment prerequisites: the generator',
-             'never reads, compares or overwrites an existing `src/main/resources/application.properties` and never invents values.', '',
-             'When `application.properties` was created by the generator (D-015) it already contains the placeholders below; otherwise add them',
-             'to the environment configuration (or export the environment variables).', '',
+             'Generated from the REST-orchestration IR. Supply runtime values via environment variables in development and the ConfigMap',
+             'pipeline inputs in deployment. The generator preserves existing development values and never invents credentials or endpoints.', '',
              '## Externalized properties (IR 1.1 `externalProperties`)', '',
              '| Name | Spring property | Environment variable | Required | Evidence |', '|---|---|---|---|---|']
     for prop in ir.get('externalProperties') or []:
         evidence = '; '.join(e.replace('|', '\\|') for e in prop['evidence'])
         lines.append(f'| `{prop["name"]}` | `{prop["property"]}` | `{prop["env"]}` | {"yes" if prop["required"] else "no"} | {evidence} |')
     lines += ['', 'Placeholder form used by the code: `${<property>:${<ENV>}}` for required values, `${<property>:${<ENV>:}}` for optional ones.', '',
-              '## Dependency endpoints', '', '| Dependency | Base URL property (required) | Timeout property (default 5000 ms) |', '|---|---|---|']
+              '## Dependency endpoints', '', 'Both timeouts use positive milliseconds. Each falls back to the existing `<prefix>.timeout-ms` setting, then to 5000 ms.',
+              '', '| Dependency | Base URL property (required) | Connect timeout | Read timeout |', '|---|---|---|---|']
     for dep in ir['dependencies']:
         kebab = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '-', dep['id']).lower()
-        lines.append(f'| {dep["service"]} | `orchestration.dependencies.{kebab}.base-url` | `orchestration.dependencies.{kebab}.timeout-ms` |')
+        prefix = f'orchestration.dependencies.{kebab}'
+        lines.append(f'| {dep["service"]} | `{prefix}.base-url` | `{prefix}.connect-timeout-ms` | `{prefix}.read-timeout-ms` |')
     if uses_sql(ir) or uses_select(ir):
         steps = [s for op in ir['operations'] for s in walk_steps(op['steps'])]
         tables = sorted({s['table'] for s in steps if s['kind'] == 'sql-insert'})

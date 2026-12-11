@@ -27,7 +27,7 @@ def prepare(repo, service, kind='gate', *, decision_id=None, path=None):
             return {'service': service, 'requestId': None, 'reason': 'current review reused; gate already CLEARED'}
         if result['status'] not in (gate.BLOCKED, gate.AWAITING_AUTHORIZATION):
             raise dc.DecisionError('complete source/semantic analysis before requesting a review')
-        for n, item in enumerate(result['blocking']):
+        for n, item in enumerate(result['blocking'][:dr.MAX_DECISIONS]):
             add('finding-' + str(n + 1), str(item['difference']), [
                 (d, f'{d}: {item["element"]}. Applies only to this exact finding; does not rewrite sources.',
                  {'kind': 'resolve-finding', 'fingerprint': item['fingerprint'], 'disposition': d}) for d in gate.DISPOSITIONS

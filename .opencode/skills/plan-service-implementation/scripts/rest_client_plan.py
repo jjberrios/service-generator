@@ -519,7 +519,7 @@ def artifacts(root: Path, yaml, input_path: Path):
     spec_raw = (ws / 'service-spec.yml').read_bytes()
     values = {'base_package': pkg, 'base_package_path': pkg.replace('.', '/'), 'group_id': target['group_id'], 'project_version': target['project_version'],
               'service_name': base.technical_identifier(target['service']), 'artifact_id': base.technical_identifier(target['service']), 'application_class': app_class}
-    for key in ('application_log_level', 'corporate_logger_level', 'http_log_level', 'root_log_level', 'log_time_zone', 'jwt_roles_claim'):
+    for key in ('application_log_level', 'corporate_logger_level', 'http_log_level', 'root_log_level', 'log_time_zone'):
         check(tech.get(key) is not None, f'technical.{key} is required in the planning input')
         values[key] = tech[key]
     values['java_version'] = archetype['platform']['java']['version']

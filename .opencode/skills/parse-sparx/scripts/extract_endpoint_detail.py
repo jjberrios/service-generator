@@ -613,11 +613,15 @@ def outer_relationships(parser: Any, relative: str) -> list[dict[str, Any]]:
             continue
         header = [fold(ix.clean_text(str(c.get("text", "")))) for c in table.rows[0]]
         if len(header) >= 4 and header[0] in RELATIONSHIP_HEADER:
+            row_target = header[5:] == ["webea target path"]
             for row in table.rows[1:]:
                 cells = [ix.clean_text(str(c.get("text", ""))) for c in row]
                 if len(cells) >= 4 and cells[0]:
+                    target = link_targets.get(cells[0])
+                    if row_target:
+                        target = ix.normalize_local_target(relative, cells[5]) if len(cells) > 5 and cells[5] else None
                     found.append({"object": cells[0], "type": cells[1], "connection": cells[2], "direction": cells[3],
-                                  "notes": cells[4] if len(cells) > 4 else "", "targetPage": link_targets.get(cells[0])})
+                                  "notes": cells[4] if len(cells) > 4 else "", "targetPage": target})
     return found
 
 

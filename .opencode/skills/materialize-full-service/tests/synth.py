@@ -123,7 +123,7 @@ SHAPES = {'inventory-service': inventory_shape, 'billing-service': billing_shape
 
 
 APPLICATION = {'inventory-service': 'InventoryServiceApplication', 'billing-service': 'BillingServiceApplication'}
-ASSEMBLY_VALUES = {'root_log_level': 'INFO', 'application_log_level': 'DEBUG', 'corporate_logger_level': 'INFO', 'http_log_level': 'WARN', 'log_time_zone': 'UTC', 'jwt_roles_claim': 'roles',
+ASSEMBLY_VALUES = {'root_log_level': 'INFO', 'application_log_level': 'DEBUG', 'corporate_logger_level': 'INFO', 'http_log_level': 'WARN', 'log_time_zone': 'UTC',
                    'vault_name': 'vault-fixture', 'builder_image': 'builder.example/maven:fixture', 'runtime_image': 'runtime.example/jre:fixture', 'container_port': '8085',
                    'spring_config_location': 'file:/config/', 'time_zone': 'UTC', 'k8s_namespace': 'fixture-ns', 'k8s_part_of': 'fixture', 'k8s_managed_by': 'factory', 'environment': 'dev',
                    'k8s_owner': 'team-fixture', 'replica_count': '1', 'k8s_tier': 'backend', 'source_repository_url': 'https://git.example/fixture.git', 'image_tag': 'fixture',

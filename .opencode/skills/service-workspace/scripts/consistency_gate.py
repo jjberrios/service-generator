@@ -20,7 +20,7 @@ import datetime
 import hashlib
 import json
 import sys
-import tempfile
+from copy import deepcopy
 import yaml
 
 AUDIT_SCRIPTS = Path(__file__).resolve().parents[2] / 'audit-sparx-swagger' / 'scripts'
@@ -163,6 +163,9 @@ def topic_of(item: dict) -> tuple:
     op = item.get('operation') or {}
     where = f"{op.get('method')} {op.get('path')}" if isinstance(op, dict) and op.get('method') else 'general'
     kind = item.get('kind')
+    element = item.get('element') or ''
+    if element.startswith('header ') and kind in ('missing-in-swagger', 'missing-in-sparx', 'requirement-difference'):
+        return (kind, element.casefold(), item.get('sparx'), item.get('swagger')), f'Encabezado {field_of(element)}'
     if kind == 'type-or-structure-difference':
         return ('type', field_of(item['element']).lower()), f'Tipo del campo {field_of(item["element"])}'
     if kind in ('requirement-difference', 'conditional-rule-difference'):
@@ -278,28 +281,42 @@ def build_manifest(ws_dir: Path, repo: Path) -> dict | None:
     return manifest
 
 
-def fresh_registry(ws_dir: Path, repo: Path, service: str, persist: bool = False) -> dict | None:
+_webea_comparison = None
+
+
+def fresh_registry(ws_dir: Path, repo: Path, service: str, persist: bool = False, *, verified_webea=False) -> dict | None:
     """Recompute the audit from the workspace artifacts and the live sources (deterministic; reuses compare_sparx_swagger)."""
+    global _webea_comparison
     p = paths(ws_dir)
     manifest = build_manifest(ws_dir, repo)
     if manifest is None:
         return None
     if manifest['service'] != service:
         raise GateError(NO_AUDIT, f'workspace artifacts belong to {manifest["service"]}, not {service}')
+    key = None
+    if verified_webea:
+        key = (Path(ws_dir).resolve(), manifest,
+               tuple(currency.sha(p[name]) if p[name].is_file() else None for name in ('supplemental', 'decisions')))
+    if key is not None and _webea_comparison and _webea_comparison[0] == key:
+        freshness = currency.verify(manifest, repo, Path(ws_dir))
+        if freshness['status'] != 'current':
+            raise GateError(NO_AUDIT, 'stale sources: ' + ' | '.join(freshness['stale']))
+        registry = deepcopy(_webea_comparison[1])
+    else:
+        try:
+            registry = cmp.build_registry(
+                service, Path(ws_dir) / 'openapi-spec.yml', Path(ws_dir) / 'sparx-authoritative-endpoint-detail.yml',
+                Path(ws_dir) / 'sparx-target-authority.yml', None, p['supplemental'], p['decisions'],
+                p['manifest'], repo, workspace=Path(ws_dir), manifest_data=manifest)
+        except SystemExit as error:
+            raise GateError(NO_AUDIT, str(error)) from error
+        if key is not None:
+            _webea_comparison = (key, deepcopy(registry))
     if persist:
         p['base'].mkdir(parents=True, exist_ok=True)
         p['manifest'].write_text(yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), encoding='utf-8')
-        manifest_path, output = p['manifest'], p['registry']
-    else:
-        tmp = Path(tempfile.mkdtemp(prefix='gate-'))
-        manifest_path, output = tmp / 'm.yml', tmp / 'f.yml'
-        manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), encoding='utf-8')
-    try:
-        cmp.build_registry(service, Path(ws_dir) / 'openapi-spec.yml', Path(ws_dir) / 'sparx-authoritative-endpoint-detail.yml', Path(ws_dir) / 'sparx-target-authority.yml', output,
-                           p['supplemental'] if p['supplemental'].is_file() else None, p['decisions'] if p['decisions'].is_file() else None, manifest_path, repo, workspace=Path(ws_dir))
-    except SystemExit as error:  # stale or unusable sources: the gate cannot be cleared
-        raise GateError(NO_AUDIT, str(error))
-    return yaml.safe_load(Path(output).read_bytes())
+        p['registry'].write_text(yaml.safe_dump(registry, sort_keys=False, allow_unicode=True, width=200), encoding='utf-8')
+    return registry
 
 
 def current_decision(ws_dir: Path, repo: Path, service: str, persist: bool = False, *, review_decisions=True) -> dict:
@@ -330,6 +347,19 @@ def current_decision(ws_dir: Path, repo: Path, service: str, persist: bool = Fal
             raise GateError(NO_AUDIT, 'invalid Sparx specification identity')
         if (candidate.get('service') or {}).get('profile') == 'batch-shell':
             spec = candidate
+    state = load(Path(ws_dir) / 'service-generation-state.yml') or {}
+    inputs = state.get('inputs') or {}
+    authority = load(Path(ws_dir) / 'sparx-target-authority.yml') or {}
+    recorded_root = (authority.get('target') or {}).get('sourceRoot')
+    if inputs.get('sparxSource') == 'webea':
+        from webea_generation import workspace_source
+        try:
+            if workspace_source(Path(repo), service, inputs) != recorded_root:
+                raise ValueError('Sparx authority is missing or belongs to a different WebEA capture')
+        except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+            raise GateError(NO_AUDIT, str(error)) from error
+    elif 'webea.json' in ((authority.get('hierarchySources') or {}).get('tocFiles') or {}):
+        raise GateError(NO_AUDIT, 'WebEA authority requires the WebEA source in the checkpoint')
     if (spec.get('service') or {}).get('profile') == 'batch-shell':
         import batch_gate
         result = batch_gate.evaluate(Path(ws_dir), Path(repo), service, sys.modules[__name__])
@@ -341,8 +371,7 @@ def current_decision(ws_dir: Path, repo: Path, service: str, persist: bool = Fal
             except (ValueError, OSError, KeyError, TypeError, yaml.YAMLError) as error:
                 result.update(status=BLOCKED, problems=[f'operational-review-unavailable: {error}'])
         return result
-    state = load(Path(ws_dir) / 'service-generation-state.yml') or {}
-    if (state.get('inputs') or {}).get('contractMode') == 'sparx-only':
+    if inputs.get('contractMode') == 'sparx-only':
         import sparx_only
         result = sparx_only.evaluate(Path(ws_dir), Path(repo), service, sys.modules[__name__])
         if review_decisions and result['status'] == AWAITING_AUTHORIZATION:
@@ -354,9 +383,8 @@ def current_decision(ws_dir: Path, repo: Path, service: str, persist: bool = Fal
                 result.update(status=BLOCKED, problems=[f'operational-review-unavailable: {error}'])
         return result
     p = paths(ws_dir)
-    registry = fresh_registry(ws_dir, repo, service, persist)
+    registry = fresh_registry(ws_dir, repo, service, persist, verified_webea=inputs.get('sparxSource') == 'webea')
     supplemental = load(p['supplemental'])
-    authority = load(Path(ws_dir) / 'sparx-target-authority.yml') or {}
     # Attachment review is mandatory with Swagger too, including legacy resumes.
     # A legacy authority without contractMode must not bypass evidence checks.
     if registry:

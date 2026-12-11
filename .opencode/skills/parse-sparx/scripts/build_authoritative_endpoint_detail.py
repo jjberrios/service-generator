@@ -81,7 +81,10 @@ def main() -> int:
     branch_id = authority["selection"]["authoritativeBranchRootId"]
     branch = next(b for b in authority["branches"] if b["branchRootId"] == branch_id)
     inactive = {(d["method"], d["path"]) for d in branch["reviewedLifecycleDecisions"] if d.get("disposition") == "inactive"}
-    _, toc_elements, _ = ra.load_toc(root / "js" / "data")
+    _, toc_elements, toc_hashes = ra.load_toc(root / "js" / "data")
+    expected_toc = (authority.get("hierarchySources") or {}).get("tocFiles") or {}
+    if "webea.json" in (toc_hashes.keys() | expected_toc.keys()) and toc_hashes != expected_toc:
+        raise SystemExit("WebEA detail source differs from the authority capture")
     toc_by_page = {e["page"]: e for e in toc_elements}
     branch_identity = {key: branch[key] for key in ("branchRootId", "branchRootGuid", "name", "pagePathPrefix")}
     branch_identity["authorityClass"] = branch["authorityClass"]

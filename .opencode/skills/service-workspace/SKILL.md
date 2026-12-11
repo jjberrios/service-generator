@@ -110,6 +110,13 @@ Flow: analyze -> authority -> `gate-evaluate` -> (semantic review -> re-evaluate
 
 ## Fast single flow and content-hash stage reuse
 
+Local Sparx exports and WebEA captures are alternative sources. `workspace_cli.py
+sparx-source <service>` prints the resolved source root from the checkpoint. For
+WebEA it checks the exact model URL, optional architecture, snapshot hashes and
+derived evidence files. Pass the printed root to the shared Sparx pipeline.
+If a refreshed WebEA capture changes that root, refresh the target authority and
+derived evidence before resuming; the gate will not reuse approval for stale evidence.
+
 One flow for every service (HTTP with Swagger, sparx-only HTTP, non-HTTP batch); no modes, no per-service rules (`stage_cache.py`,
 `stage_trace.py`, `stage_flow.py`):
 

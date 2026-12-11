@@ -123,7 +123,7 @@ def parameters(root: Path, yaml: Any, input_path: Path, ctx: tuple) -> dict:
                'group_id': target['group_id'], 'project_version': target['project_version'],
                'service_name': base.technical_identifier(target['service']), 'artifact_id': base.technical_identifier(target['service']),
                'application_class': base.pascal(target['service']) + 'Application'}
-    for key in ('application_log_level', 'corporate_logger_level', 'http_log_level', 'root_log_level', 'log_time_zone', 'jwt_roles_claim'):
+    for key in ('application_log_level', 'corporate_logger_level', 'http_log_level', 'root_log_level', 'log_time_zone'):
         current[key] = config['technical'][key]
     for name, value in current.items():
         resolved[name] = {**resolved.get(name, {}), 'name': name, 'value': value,
@@ -150,7 +150,8 @@ def parameters(root: Path, yaml: Any, input_path: Path, ctx: tuple) -> dict:
     template_text = template.read_text(encoding='utf-8')
     blocks = re.findall(r'# = ([A-Za-z /]+)\r?\n', template_text)
     check('SUBTYPES IDF' not in template_text and not re.search(r'(?m)^(subtype|detail|message)\.', template_text), 'Archetype properties template contains excluded domain sections.')
-    check(all(v in template_text for v in ('${DB_URL}', '${DB_USERNAME}', '${DB_PASSWORD}')), 'Archetype template must use environment datasource values.')
+    check(all(re.search(r'\$\{' + name + r'(?::[^}]+)?\}', template_text)
+              for name in ('DB_URL', 'DB_USERNAME', 'DB_PASSWORD')), 'Archetype template must use environment datasource values.')
     db = {'spring.datasource.url': '${DB_URL}', 'spring.datasource.username': '${DB_USERNAME}', 'spring.datasource.password': '${DB_PASSWORD}',
           'spring.datasource.driver-class-name': 'oracle.jdbc.OracleDriver'}
     return {'version': 2, 'mode': 'full', 'service': target['service'], 'values': current,
@@ -167,8 +168,7 @@ def parameters(root: Path, yaml: Any, input_path: Path, ctx: tuple) -> dict:
                            'runtimeEnvironmentOnly': ['JWT_SECRET_KEY'],
                            'persistence': persistence_authority(archetype, config),
                            'applicationProperties': {'renderFrom': template.relative_to(root).as_posix(), 'sha256': digest(template), 'baselineBlocks': blocks,
-                                                     'replacements': {'__SERVICE_NAME__': target['service'], '__BASE_PACKAGE__': target['base_package'],
-                                                                      '__JWT_ROLES_CLAIM__': config['technical']['jwt_roles_claim']},
+                                                     'replacements': {'__SERVICE_NAME__': target['service'], '__BASE_PACKAGE__': target['base_package']},
                                                      'explicitTargetPort': target.get('server_port'),
                                                      'excludedSections': ['SUBTYPES IDF (subtype.*, detail.*, message.*)'],
 'referenceCredentialsCopied': False},

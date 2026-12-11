@@ -20,6 +20,11 @@ PLAN_PATH = Path(".factory/implementation-plan.yml")
 GENERATION_PARAMETERS_PATH = Path(".factory/generation-parameters.yml")
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'service-workspace' / 'scripts'))
 from generation_context import resolve_archetype, resolve_context
+import artifact_integrity
+import file_protection
+import sandbox_paths
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'materialize-full-service' / 'scripts'))
+import assemble_project
 DEFAULT_OUTPUT = None
 MANIFEST_NAME = ".generation-manifest.yml"
 TOKEN_RE = re.compile(r"__[A-Z0-9_]+__")
@@ -39,8 +44,7 @@ def yaml_module() -> Any:
 
 
 def read_yaml(path: Path, root: Path, yaml: Any) -> tuple[Any, bytes]:
-    resolved = path.resolve()
-    if path.is_symlink() or not path.is_file() or not resolved.is_relative_to(root):
+    if path.is_symlink() or not path.is_file() or not sandbox_paths.contained(path, root):
         raise MaterializationError(f"Missing or unsafe approved input: {path.as_posix()}")
     payload = path.read_bytes()
     try:
@@ -489,12 +493,18 @@ def materialize_bytes(root: Path, spec: dict[str, Any], plan: dict[str, Any], pa
     for relative, entry in sorted(entries.items()):
         status = str(entry["generationStatus"])
         source = str(entry.get("source") or "")
+        if relative == assemble_project.EXAMPLE and (arch.get("runtime") or {}).get("application_properties"):
+            config = arch["runtime"]["application_properties"]
+            database_enabled = not config.get("conditional_oracle") or assemble_project.uses_database(plan)
+            output[relative] = assemble_project.properties_example(
+                root / resolve_archetype(root), resolved, database_enabled=database_enabled)
+            continue
         if status in {"archetype-copy", "archetype-parameterize"}:
             prefix = resolve_archetype(root).as_posix() + "/"
             if not source.startswith(prefix):
                 raise MaterializationError(f"Archetype file has an invalid source path: {source}")
             src = root / Path(source.replace("/", os.sep))
-            if src.is_symlink() or not src.is_file() or not src.resolve().is_relative_to(root):
+            if src.is_symlink() or not src.is_file() or not sandbox_paths.contained(src, root):
                 raise MaterializationError(f"Missing or unsafe archetype template: {source}")
             payload = src.read_bytes()
             if status == "archetype-parameterize":
@@ -535,6 +545,8 @@ def materialize_bytes(root: Path, spec: dict[str, Any], plan: dict[str, Any], pa
         else:
             raise MaterializationError(f"Disallowed file status reached the materializer: {relative}: {status}")
         output[relative] = payload
+        if relative == assemble_project.EXAMPLE:
+            continue
         generated_metadata.append({
             "path": relative,
             "source": manifest_source_path(source, parameter_tokens),
@@ -544,12 +556,14 @@ def materialize_bytes(root: Path, spec: dict[str, Any], plan: dict[str, Any], pa
 
     omitted_metadata = []
     unresolved = plan.get("unresolvedImplementation") or {}
-    operation_gaps = [gap.get("reason") for operation in (unresolved.get("operations") or [])
-                      for gap in (operation.get("missing") or []) if gap.get("reason")]
-    persistence_gaps = [gap.get("reason") for gap in (unresolved.get("persistence") or {}).get("evidenceGaps", [])
-                        if gap.get("reason")]
-    integration_gaps = [gap.get("reason") for gap in (unresolved.get("integrations") or {}).get("evidenceGaps", [])
-                        if gap.get("reason")]
+    def gap_reasons(gaps):
+        reasons = (gap.get("reason") if isinstance(gap, dict) else gap for gap in gaps)
+        return [reason for reason in reasons if reason]
+
+    operation_gaps = gap_reasons(gap for operation in (unresolved.get("operations") or [])
+                                 for gap in (operation.get("missing") or []))
+    persistence_gaps = gap_reasons((unresolved.get("persistence") or {}).get("evidenceGaps", []))
+    integration_gaps = gap_reasons((unresolved.get("integrations") or {}).get("evidenceGaps", []))
     for entry in plan.get("files", {}).get("omitUnresolved") or []:
         entry_type = str(entry.get("type", ""))
         reason_text = str(entry.get("reason", ""))
@@ -623,7 +637,7 @@ def validate_generated(spec: dict[str, Any], plan: dict[str, Any], params: dict[
     actual_paths = set(files) - {MANIFEST_NAME}
     if actual_paths != planned_paths:
         raise MaterializationError(f"Generated inventory differs from authorized plan. Missing={sorted(planned_paths-actual_paths)}, extra={sorted(actual_paths-planned_paths)}")
-    if len(manifest["generatedFiles"]) != len(actual_paths):
+    if {item["path"] for item in manifest["generatedFiles"]} != actual_paths - {assemble_project.EXAMPLE}:
         raise MaterializationError("Manifest generated-file inventory is incomplete.")
     package = str(params["service"]["package"])
     inactive = (spec.get("inactive") or {}).get("operations") or []
@@ -689,8 +703,65 @@ def build_from_approved_inputs(root: Path, yaml: Any) -> tuple[dict[str, bytes],
     check_ready_inputs(spec, plan, params, arch, entries)
     before = snapshots(root, ARCHETYPE_ROOT)
     files, manifest = materialize_bytes(root, spec, plan, params, arch, entries)
+    if (arch.get("runtime") or {}).get("application_properties") and assemble_project.EXAMPLE not in files:
+        raise MaterializationError("The scaffold plan must authorize the archetype's development application.properties.")
     validate_generated(spec, plan, params, files, manifest, arch)
+    if (arch.get("delivery") or {}).get("include_in_scaffold"):
+        out = root / resolve_context(root).output
+        files.update(assemble_delivery(root, out, plan, manifest, plan.get("requiredDeliveryFiles", [])))
+        files[MANIFEST_NAME] = encode_yaml(manifest, yaml)
     return files, manifest, before
+
+
+def assemble_delivery(root, output, plan, manifest, required=None):
+    delivery = assemble_project.render(plan, root, root / ".factory", output, delivery_only=True)
+    records = delivery["files"]
+    expected = delivery["report"]["requiredDeliveryFiles"]
+    if not expected or sorted(records) != expected or (required is not None and required != expected):
+        raise MaterializationError("Delivery files do not match the archetype and scaffold plan.")
+    manifest["generatedFiles"] = sorted(
+        [item for item in manifest["generatedFiles"] if item["path"] not in records]
+        + [{"path": path, "source": record["source"], "reason": "Archetype delivery baseline"}
+           for path, record in records.items()],
+        key=lambda item: item["path"],
+    )
+    manifest["omittedFiles"] = [item for item in manifest["omittedFiles"] if item.get("path") not in records]
+    manifest["fileInventory"] = sorted(
+        [item for item in manifest.get("fileInventory", []) if item["path"] not in records]
+        + [{"path": path, "sha256": record["sha256"]} for path, record in records.items()],
+        key=lambda item: item["path"],
+    )
+    pending = delivery["report"]["pendingDeploymentParameters"]
+    configmap_inputs = delivery["report"].get("configMapInputs", {})
+    manifest["requiredDeliveryFiles"] = expected
+    manifest["pendingDeploymentParameters"] = pending
+    if configmap_inputs:
+        manifest["configMapInputs"] = configmap_inputs
+    manifest["deliveryArchetype"] = {
+        "path": plan["inputs"]["archetype"]["path"],
+        "fingerprints": artifact_integrity.archetype_hashes(root / resolve_archetype(root)),
+    }
+    manifest["readiness"]["deploymentGenerationReady"] = True
+    manifest["readiness"]["deploymentExecutionReady"] = not (pending or configmap_inputs)
+    return {path: record["bytes"] for path, record in records.items()}
+
+
+def complete_delivery(root, output, yaml):
+    manifest, _ = read_yaml(output / MANIFEST_NAME, root, yaml)
+    plan, plan_bytes = read_yaml(root / PLAN_PATH, root, yaml)
+    archetype, _ = read_yaml(root / resolve_archetype(root) / "archetype.yml", root, yaml)
+    if ((manifest.get("generation") or {}).get("mode") != "scaffold"
+            or (plan.get("plan") or {}).get("mode") != "scaffold"
+            or not (archetype.get("delivery") or {}).get("include_in_scaffold")):
+        raise MaterializationError("Delivery completion requires an existing scaffold and an eligible archetype.")
+    if (output.is_symlink() or output.resolve().parent != (root / "output").resolve()):
+        raise MaterializationError("Unsafe scaffold output directory.")
+    if manifest["inputs"]["implementationPlan"]["fingerprint"] != sha256(plan_bytes):
+        raise MaterializationError("The existing scaffold manifest does not match its implementation plan.")
+    payload = assemble_delivery(root, output, plan, manifest)
+    artifact_integrity.publish(output.resolve(), (root / ".factory").resolve(), payload, encode_yaml(manifest, yaml))
+    print({"output": output.relative_to(root).as_posix(), "deliveryFiles": sorted(payload),
+           "pendingDeploymentParameters": sorted(manifest["pendingDeploymentParameters"])})
 
 
 def _enforce_consistency_gate():
@@ -709,6 +780,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--verify-determinism", action="store_true")
+    parser.add_argument("--delivery-only", action="store_true",
+                        help="Complete archetype delivery files in an existing scaffold.")
     parser.add_argument("--verify-only", action="store_true",
                         help="Verify reproducibility and an existing output without writing the final output directory.")
     parser.add_argument("--refresh-manifest-only", action="store_true",
@@ -716,11 +789,23 @@ def main() -> int:
     args = parser.parse_args()
     root = Path.cwd().resolve()
     try:
-        expected_output = resolve_context(root).output
+        context = resolve_context(root)
+        expected_output = context.output
         if args.output is not None and args.output != expected_output:
             raise MaterializationError('output-selection-conflict')
         args.output = expected_output
         yaml = yaml_module()
+        if args.delivery_only:
+            if args.verify_determinism or args.verify_only or args.refresh_manifest_only:
+                raise MaterializationError("--delivery-only cannot be combined with verification or manifest refresh.")
+            workspace = (root / ".factory").resolve()
+            repo = workspace.parents[2] if workspace.parent.name == "services" else root
+            with artifact_integrity.service_lock(repo, context.service):
+                gate_exit = _enforce_consistency_gate()
+                if gate_exit is not None:
+                    return gate_exit
+                complete_delivery(root, root / args.output, yaml)
+            return 0
         files, manifest, before = build_from_approved_inputs(root, yaml)
 
         output = (root / args.output).absolute()
@@ -751,8 +836,11 @@ def main() -> int:
             if not output.is_dir():
                 raise MaterializationError(f"Verification output directory does not exist: {output}")
             actual = {item.relative_to(output).as_posix(): sha256(item.read_bytes())
-                      for item in output.rglob("*") if item.is_file()}
-            expected = {path: sha256(payload) for path, payload in files.items()}
+                      for item in output.rglob("*") if item.is_file()
+                      and item.relative_to(output).as_posix() != assemble_project.EXAMPLE}
+            expected = {path: sha256(payload) for path, payload in files.items() if path != assemble_project.EXAMPLE}
+            if assemble_project.EXAMPLE in files and not (output / assemble_project.EXAMPLE).is_file():
+                raise MaterializationError("Existing output is missing development application.properties.")
             if actual != expected:
                 raise MaterializationError("Existing final output differs from deterministic materialization.")
         elif args.refresh_manifest_only:
@@ -760,8 +848,9 @@ def main() -> int:
                 raise MaterializationError(f"Cannot refresh manifest; output directory does not exist: {output}")
             actual_nonmanifest = {item.relative_to(output).as_posix(): sha256(item.read_bytes())
                                   for item in output.rglob("*") if item.is_file()
-                                  and item.relative_to(output).as_posix() != MANIFEST_NAME}
-            expected_nonmanifest = {path: sha256(payload) for path, payload in files.items() if path != MANIFEST_NAME}
+                                   and item.relative_to(output).as_posix() not in {MANIFEST_NAME, assemble_project.EXAMPLE}}
+            expected_nonmanifest = {path: sha256(payload) for path, payload in files.items()
+                                    if path not in {MANIFEST_NAME, assemble_project.EXAMPLE}}
             if actual_nonmanifest != expected_nonmanifest:
                 raise MaterializationError("Cannot refresh manifest because generated file contents differ from the current plan.")
             manifest_path = output / MANIFEST_NAME
@@ -774,12 +863,13 @@ def main() -> int:
         if before != after:
             raise MaterializationError("An authoritative input changed during materialization.")
         print({"output": output.relative_to(root).as_posix(),
-               "files": len(files), "generatedFiles": len(files) - 1,
+               "files": len(files), "generatedFiles": len(manifest["generatedFiles"]),
                "manifestSha256": sha256(files[MANIFEST_NAME]),
                "treeSha256": sha256("".join(f"{p}\0{h}\n" for p, h in inventory(files)).encode("utf-8")),
                "determinismVerified": bool(args.verify_determinism)})
         return 0
-    except (MaterializationError, OSError, KeyError, TypeError, ValueError) as exc:
+    except (MaterializationError, assemble_project.AssemblyError, artifact_integrity.IntegrityError,
+            file_protection.ProtectedFileError, OSError, KeyError, TypeError, ValueError) as exc:
         print(f"materialize_scaffold.py: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 

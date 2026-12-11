@@ -34,7 +34,7 @@ MARKER = '    // ================= ACTIVIDADES (LOGS) ================='
 GENERATOR_FILES = ['dom_cpe_request_java.py', 'dom_cpe_request_tests.py', 'dom_cpe_request_materializer.py']
 PARAMETERS = {'base_package': PACKAGE, 'base_package_path': PACKAGE.replace('.', '/'), 'group_id': PACKAGE, 'project_version': '1.0.0-SNAPSHOT',
               'application_class': APPLICATION_CLASS, 'application_log_level': 'INFO', 'corporate_logger_level': 'INFO', 'http_log_level': 'INFO', 'root_log_level': 'INFO',
-              'log_time_zone': 'UTC', 'jwt_roles_claim': 'roles', 'java_version': '21', 'spring_boot_version': '3.4.1'}
+              'log_time_zone': 'UTC', 'java_version': '21', 'spring_boot_version': '3.4.1'}
 ASSUMPTIONS = [
     ('A-01', 'Base package com.claro.dom.cperequest and application class DomCpeRequestApplication are technical choices; no source defines them.'),
     ('A-02', 'All tables are mapped in schema FACEL (Sparx qualifies EPDREQUEST/EPDQUERY/EPDQUERYSTATUS as FACEL.*; the POST/GET text omits the schema).'),
@@ -146,6 +146,7 @@ def materialize(repo, service, dry_run=False, archetype='archetypes/claro-spring
         if dry_run:
             return report
         publish(out_dir, ws.dir, payload, manifest_bytes)
+        ap.apply_properties(out_dir, assembly)
         for rel, data in (assembly.get('createOnly') or {}).items():
             if not (out_dir / rel).exists():
                 write_atomic(out_dir / rel, data)

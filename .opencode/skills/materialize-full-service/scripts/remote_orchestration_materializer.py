@@ -151,6 +151,7 @@ def _materialize_checked(repo, service, dry_run=False):
     if dry_run:
         return report
     publish(out_dir, ws.dir, payload, manifest_bytes)
+    ap.apply_properties(out_dir, assembly)
     for rel, data in (assembly.get('createOnly') or {}).items():
         if not (out_dir / rel).exists():
             write_atomic(out_dir / rel, data)

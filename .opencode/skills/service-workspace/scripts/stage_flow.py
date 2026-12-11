@@ -111,12 +111,25 @@ def preflight(ws) -> dict:
             blockers.append({'check': 'openapi', 'kind': 'invalid input', 'detail': f'OpenAPI not found under input/contracts: {openapi!r}'})
     else:
         checks['openapi'] = 'not-applicable' if mode in ('sparx-only', None) else 'unknown'
-    if inputs.get('sparx'):
+    source = inputs.get('sparxSource')
+    if source is not None and source not in ('export', 'webea'):
+        blockers.append({'check': 'sparxSource', 'kind': 'invalid input', 'detail': f'inputs.sparxSource must be export|webea, got {source!r}'})
+    elif source == 'webea':
+        from webea_generation import workspace_source
+        try:
+            checks['sparx'] = workspace_source(ws.repo, ws.service, inputs)
+            checks['sparxSource'] = 'webea-snapshot'
+        except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+            checks['sparx'] = 'not-verified'
+            blockers.append({'check': 'sparxSource', 'kind': 'invalid input', 'detail': str(error)})
+    elif source == 'export':
+        checks['sparxSource'] = 'export'
+    if source != 'webea' and inputs.get('sparx'):
         try:
             checks['sparx'] = wsm.resolve_sparx_root(ws.repo, inputs['sparx'])
         except wsm.WorkspaceError as error:
             blockers.append({'check': 'sparx', 'kind': 'invalid input', 'detail': str(error)})
-    else:
+    elif source != 'webea':
         checks['sparx'] = 'not-recorded'
     if not (state.get('archetype') or {}).get('path'):
         blockers.append({'check': 'archetype', 'kind': 'invalid input', 'detail': 'no archetype selected in the checkpoint (never defaulted)'})
@@ -211,6 +224,17 @@ def flow(ws) -> dict:
         return _finish(ws, report, since)
     cache = sc.StageCache(ws)
     records = cache.records()
+    if check['checks'].get('sparxSource') == 'webea-snapshot':
+        root = check['checks']['sparx']
+        authority = gate.load(ws.dir / 'sparx-target-authority.yml') or {}
+        if authority and (authority.get('target') or {}).get('sourceRoot') != root:
+            report.update(status='needs-specialist', nextAction=f'WebEA capture changed; refresh authority and target evidence using {root}')
+            return _finish(ws, report, since)
+        view_prefix = root.rsplit('/', 1)[0] + '/'
+        records = [record for record in records if not any(
+            arg.startswith(view_prefix) and not (arg == root or arg.startswith(root + '/'))
+            for arg in record['command']
+        )]
     produced = {o for r in records for o in (r.get('outputs') or {})}
     if not records:
         report.update(status='no-recorded-stages', nextAction='run the pipeline stages through workspace_cli (run, gate-evaluate, materialize, validate); '

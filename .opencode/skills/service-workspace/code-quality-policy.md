@@ -48,6 +48,10 @@ as passed without real tool evidence (`not-verified` otherwise).
   CSRF/security beyond what the archetype baseline and the sources specify; report
   it as a review risk instead of changing it silently.
 - Sanitize error responses (no SQL, stack traces, hosts or credentials).
+- Every outbound HTTP client must apply both a finite positive connect timeout
+  and a finite positive read timeout to the transport actually used. Externalize
+  and document the values and units. A pool wait or total operation deadline
+  cannot replace either timeout.
 - Use parameterized SQL only (`PreparedStatement`/bind parameters); never
   concatenate user input. Identifiers such as schema names must come from a
   validated allowlist pattern.
@@ -68,6 +72,19 @@ as passed without real tool evidence (`not-verified` otherwise).
 - Without executing JaCoCo, the register `coverage-scope.yml` stays `not-verified`;
   report the planned coverage honestly (components/rules with and without tests).
 - Real 100% verification requires a separately authorized Maven/JaCoCo run.
+
+## Jenkins build name (`nombreDeCompilado`)
+
+- The Jenkinsfile value must be the lowercase kebab-case technical identifier
+  (`orq-journeyEntry` -> `orq-journey-entry`), the same `service_name` /
+  `artifact_id` derived by `assemble_project.py`. Never use the original mixed-case
+  service name.
+- Reason: the pipeline library uses it as the container image repository (podman
+  rejects uppercase: "repository name must be lowercase") and as the Sonar
+  `projectKey` (a key differing only by case from an existing project is rejected).
+- The same value must be used in the image reference of `config/` manifests.
+- When migrating an existing project whose Sonar key had uppercase letters, the
+  Sonar key must be renamed by a Sonar administrator; report it, never work around it.
 
 ## Where it is enforced
 

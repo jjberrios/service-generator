@@ -241,6 +241,7 @@ def materialize_unlocked(repo, service, dry_run=False, assemble=True):
     if dry_run:
         return report
     publish(out_dir, ws.dir, payload, manifest_bytes)
+    __import__('assemble_project').apply_properties(out_dir, assembly)
     for rel, data in (assembly.get('createOnly') or {}).items():
         if not (out_dir / rel).exists():
             write_atomic(out_dir / rel, data)

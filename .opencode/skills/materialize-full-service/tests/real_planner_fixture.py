@@ -127,7 +127,7 @@ def prepare(repo, name):
     ws = fx.clear_gate(repo, name, fx.SERVICES[name]['route'])
     shape = fx.SERVICES[name]
     spec = specification(name)
-    technical = {k: fx.ASSEMBLY_VALUES[k] for k in ('application_log_level', 'corporate_logger_level', 'http_log_level', 'root_log_level', 'log_time_zone', 'jwt_roles_claim')}
+    technical = {k: fx.ASSEMBLY_VALUES[k] for k in ('application_log_level', 'corporate_logger_level', 'http_log_level', 'root_log_level', 'log_time_zone')}
     technical.update(database_product='oracle', jdbc_url='${DB_URL}', generated_id_assumption='Synthetic test: database provides an IDENTITY key.',
         header_roles={c: shape['header_names'][fx.ROLE_HEADERS[c]] for c in shape['headers']})
     config = {'version': 1, 'mode': 'full', 'target': {'service': name, 'base_package': shape['package'], 'group_id': shape['package'],

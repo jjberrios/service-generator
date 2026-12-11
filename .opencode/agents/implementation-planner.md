@@ -37,7 +37,7 @@ secrets/environment files. The orchestrator owns canonical checkpoint publicatio
 serialize same-service `workspace_cli.py run` calls that write shared artifacts.
 Isolated invocations still require disjoint outputs to run in parallel.
 
-Required output checklist (claro-spring-ms Java 21): the plan must not gate or omit `.mvn/`, `mvnw`, `mvnw.cmd`, `Dockerfile`, `Jenkinsfile` and `config/` (deployment, ExternalSecret, configmap); the materializer always generates them, with `<<REQUIRED:name>>` placeholders for values lacking an approved source (reported, never invented, never a stop).
+Required output checklist (claro-spring-ms Java 21, scaffold and full): `.mvn/`, `mvnw`, `mvnw.cmd`, `Dockerfile`, `Jenkinsfile`, `config/` (deployment, ExternalSecret, configmap), the two declared SHA-256-pinned JARs in `libs/`, and the untracked development `src/main/resources/application.properties`. Missing deployment values use Jinja variables in deployment and ExternalSecret and are reported as pending (D-023).
 
 Read root `AGENTS.md` and load `plan-service-implementation` before planning.
 Follow `service-workspace/question-policy.md`. Choose internal engineering names

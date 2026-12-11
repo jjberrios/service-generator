@@ -414,8 +414,11 @@ def main() -> int:
 
         review_decisions = copy.deepcopy((sparx.get("traceability") or {}).get("reviewedDecisions") or [])
         openapi_validation = copy.deepcopy(openapi.get("validation") or {})
+        contract_title = (openapi.get("service") or {}).get("title")
+        target_name = state.get("targetService") or contract_title
         spec = {
-            "service": {"name": (openapi.get("service") or {}).get("title"),
+            "service": {"name": target_name,
+                        **({"contractTitle": contract_title} if contract_title != target_name else {}),
                         "contractVersion": (openapi.get("service") or {}).get("version"),
                         "description": (openapi.get("service") or {}).get("description"),
                         "servers": copy.deepcopy(openapi.get("servers") or []),
@@ -600,15 +603,18 @@ def recalculate_readiness(root: Path, output_arg: Path, archetype_arg: Path, yam
     inactive_excluded = not (active_keys & inactive_keys)
     archetype_available = bool((archetype.get("archetype") or {}).get("id")
                                 and (archetype.get("archetype") or {}).get("version"))
+    operation_gaps = [(item.get("unresolved") or (item.get("behavior") or {}).get("unresolved") or {})
+                      for item in operations]
     unresolved_explicit = bool(blockers) and all(
-        (item.get("behavior") or {}).get("unresolved")
-        for item in operations
+        gaps.get("missingEvidence") or gaps.get("ambiguities")
+        or (item.get("behavior") or {}).get("matchStatus") == "matched"
+        for item, gaps in zip(operations, operation_gaps)
     ) if not behavior_complete else True
 
     required_gaps = any(
         gap.get("implementationBlocker") is not False
-        for item in operations
-        for gap in ((item.get("behavior") or {}).get("unresolved") or {}).get("missingEvidence", [])
+        for gaps in operation_gaps
+        for gap in gaps.get("missingEvidence", [])
     )
     unresolved_root = spec.get("unresolved") or {}
     strict_ready = (contract_complete and behavior_complete and not blockers and not required_gaps
@@ -619,11 +625,8 @@ def recalculate_readiness(root: Path, output_arg: Path, archetype_arg: Path, yam
     unresolved = []
     if not behavior_complete:
         unresolved.extend(copy.deepcopy(blockers))
-        for item in operations:
-            behavior = item.get("behavior") or {}
-            gaps = (behavior.get("unresolved") or {}).get("missingEvidence") or []
-            ambiguities = (behavior.get("unresolved") or {}).get("ambiguities") or []
-            for gap in gaps + ambiguities:
+        for item, gaps in zip(operations, operation_gaps):
+            for gap in (gaps.get("missingEvidence") or []) + (gaps.get("ambiguities") or []):
                 unresolved.append({"operationId": item.get("operationId"), **copy.deepcopy(gap)})
 
     scope = {
@@ -741,7 +744,10 @@ def build_operation(operation: dict[str, Any], index: int, match_status: str,
         matched_evidence.update(refs(action))
     for group, sink in (("ambiguities", per_op_ambiguities), ("missingEvidence", per_op_missing)):
         for issue in ((sparx.get("unresolved") or {}).get(group) or []):
-            if matched_evidence.intersection(map(str, issue.get("evidenceIds") or [])):
+            omitted_issue = (match_status == "contract-only-omitted"
+                             and normalized_method(issue.get("method")) == method
+                             and normalized_path(issue.get("path")) == path)
+            if omitted_issue or matched_evidence.intersection(map(str, issue.get("evidenceIds") or [])):
                 sink.append(copy.deepcopy(issue))
     behavior = {
         "matchStatus": match_status,

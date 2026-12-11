@@ -1,4 +1,5 @@
 """Decision context v1. Content identity, NEVER human identity or authorization."""
+from datetime import date
 import hashlib
 import json
 from pathlib import Path
@@ -24,10 +25,16 @@ class DecisionError(ValueError):
     pass
 
 
+def encode_yaml_scalar(value):
+    if isinstance(value, date):
+        return {'$yamlTimestamp': value.isoformat()}
+    raise TypeError(f'Unsupported decision value: {type(value).__name__}')
+
+
 def canonical(value):
     try:
         return (json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
-                           separators=(',', ':')) + '\n').encode('utf-8')
+                           separators=(',', ':'), default=encode_yaml_scalar) + '\n').encode('utf-8')
     except (ValueError, TypeError, RecursionError) as error:
         raise DecisionError('non-json-decision-contract') from error
 
@@ -81,9 +88,11 @@ def build(repo, service, purpose):
                     source_path(repo, value)
                     sources.add(value)
                 elif key in ('page', 'pagePath') and isinstance(value, str) and root:
-                    rel = root.rstrip('/') + '/' + value.split('#', 1)[0]
-                    source_path(repo, rel)
-                    sources.add(rel)
+                    page = value.split('#', 1)[0]
+                    if page:
+                        rel = page if page.startswith('input/sparx/') else root.rstrip('/') + '/' + page
+                        source_path(repo, rel)
+                        sources.add(rel)
                 collect(value)
         elif isinstance(node, list):
             for value in node:
@@ -99,13 +108,15 @@ def build(repo, service, purpose):
             rel = path.relative_to(repo).as_posix()
             source_path(repo, rel)
             sources.add(rel)
-    live = {rel: hashlib.sha256(source_path(repo, rel).read_bytes()).hexdigest()
-            if source_path(repo, rel).is_file() else None for rel in sorted(sources)}
     # Validate all recorded TOC references too, before the legacy evaluator reads.
     for rel in authority.get('hierarchySources', {}).get('tocFiles', {}) or {}:
         # Recorded TOC keys are filenames, scoped to js/data by the parser.
         if root:
-            source_path(repo, root.rstrip('/') + '/js/data/' + rel)
+            toc = root.rstrip('/') + '/js/data/' + rel
+            source_path(repo, toc)
+            sources.add(toc)
+    live = {rel: hashlib.sha256(source_path(repo, rel).read_bytes()).hexdigest()
+            if source_path(repo, rel).is_file() else None for rel in sorted(sources)}
     try:
         # Factual evaluation never consumes grants: contexts cannot depend on
         # the approvals they will later validate (or recursively validate them).

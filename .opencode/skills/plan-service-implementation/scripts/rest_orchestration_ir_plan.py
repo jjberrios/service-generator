@@ -23,8 +23,7 @@ import build_implementation_plan as planner_base  # noqa: E402
 import rest_orchestration_ir as irm  # noqa: E402
 
 SUPPORTED_ARCHETYPES = ('claro-spring-ms',)
-VALUES = {'application_log_level': 'INFO', 'corporate_logger_level': 'INFO', 'http_log_level': 'INFO', 'root_log_level': 'INFO', 'log_time_zone': 'UTC',
-          'jwt_roles_claim': 'roles', 'java_version': '21', 'spring_boot_version': '3.4.1'}
+VALUES = {'application_log_level': 'INFO', 'corporate_logger_level': 'INFO', 'http_log_level': 'INFO', 'root_log_level': 'INFO', 'log_time_zone': 'UTC', 'java_version': '21', 'spring_boot_version': '3.4.1'}
 
 
 class PlanningError(ValueError):
@@ -90,7 +89,8 @@ def build(ws_dir: Path, repo: Path, service: str, archetype: str):
             'models': [], 'persistenceModel': {'storage': 'none', 'reason': 'the IR declares no persistence; every integration is a declared remote call (D-011 baseline dependencies kept, no entity/repository generated)'},
             'activityLogging': {'requestHeaders': {'roles': {r: ir['requestHeaders'][r] for r in irm.ROLES if r in ir['requestHeaders']}}},
             'technicalChoices': {'http-client': {'mechanism': 'Spring RestClient (spring-boot-starter-web baseline, no added dependency) with JSON trees; base URLs are mandatory external configuration',
-                                                 'timeoutDefaultMs': 5000, 'justification': 'technical convention of the generic backend, overridable per dependency by orchestration.dependencies.<id>.timeout-ms'},
+                                                  'timeoutDefaultMs': 5000,
+                                                  'justification': 'D-020: set connect and read timeouts separately via orchestration.dependencies.<id>.connect-timeout-ms and .read-timeout-ms; each falls back to the existing .timeout-ms, then 5000 ms'},
                                  'cache': {'mechanism': 'process-local ConcurrentHashMap keyed by dependency, method, path and parameters; TTL and stale fallback only where the IR declares them'},
                                  'mavenAdditions': {'dependencies': [], 'note': 'no dependency beyond the approved POM baseline (D-012)'},
                                  'naming': {'basePackage': 'service-spec service.package when present, else D-008 com.claro.<identity>.support',

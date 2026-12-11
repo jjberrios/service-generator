@@ -50,18 +50,21 @@ class ExampleTests(Base):
     def test_parameters_are_resolved_and_secrets_are_environment_placeholders(self):
         _, text = self.example('inventory-service')
         found = self.keys(text)
-        self.assertEqual((found['spring.application.name'], found['springdoc.packagesToScan'], found['logging.level.com.acme.inventory.core'], found['security.jwt.roles-claim']),
-                         ('inventory-service', 'com.acme.inventory.core', 'DEBUG', 'roles'))
-        for key, env in (('security.jwt.secret-key', 'JWT_SECRET_KEY'), ('spring.datasource.url', 'DB_URL'), ('spring.datasource.username', 'DB_USERNAME'), ('spring.datasource.password', 'DB_PASSWORD')):
-            self.assertEqual(found[key], '${' + env + '}')
+        self.assertEqual((found['spring.application.name'], found['springdoc.packagesToScan'], found['logging.level.com.acme.inventory.core']),
+                         ('inventory-service', 'com.acme.inventory.core', 'DEBUG'))
+        self.assertEqual(found['spring.datasource.password'], '${DB_PASSWORD}')
+        self.assertEqual(found['spring.datasource.username'], '${DB_USERNAME:BURO_CST_CORE}')
+        self.assertTrue(found['spring.datasource.url'].startswith('${DB_URL:jdbc:oracle:thin:'))
+        self.assertEqual(found['app.datasource.schema'], 'BURO_CST_CORE')
+        self.assertTrue(found['security.jwt.secret-key'].startswith('${JWT_SECRET_KEY:'))
         self.assertEqual(ap.unresolved(text), [])
 
     def test_the_example_documents_how_to_create_the_real_file(self):
         _, text = self.example()
         self.assertNotIn('server.port', text)
-        self.assertIn('${JWT_SECRET_KEY}', text)
+        self.assertIn('${JWT_SECRET_KEY:', text)
 
-    def test_the_example_is_a_tracked_assembled_file_with_a_manifest_hash(self):
+    def test_application_properties_is_reported_but_not_tracked(self):
         out, _ = self.example()
         manifest = yaml.safe_load((out / '.generation-manifest.yml').read_bytes())
         rows = {r['path']: r for r in manifest['fileInventory']}
@@ -69,13 +72,14 @@ class ExampleTests(Base):
         report = yaml.safe_load((self.ws('billing-service') / 'materialization-report.yml').read_bytes())
         self.assertEqual(report['assembly']['applicationProperties']['path'], EXAMPLE)
 
-    def test_the_real_application_properties_is_never_created_nor_touched(self):
+    def test_reconciliation_adds_missing_keys_and_preserves_local_values(self):
         target = self.repo / 'output' / 'billing-service' / 'src/main/resources/application.properties'
         target.parent.mkdir(parents=True)
         target.write_bytes(b'local=environment\n')
         fx.ready_service(self.repo, 'billing-service')
         mz.materialize(self.repo, 'billing-service')
-        self.assertEqual(target.read_bytes(), b'local=environment\n')
+        self.assertIn(b'local=environment', target.read_bytes())
+        self.assertIn(b'spring.application.name=', target.read_bytes())
         self.assertTrue((target.parent / 'application.properties').is_file())
 
     def test_a_hand_edited_example_is_protected_and_an_untracked_one_is_kept(self):
@@ -87,11 +91,11 @@ class ExampleTests(Base):
         self.assertEqual(path.read_bytes(), edited)
 
     def test_a_missing_parameter_stops_before_any_write(self):
-        fx.ready_service(self.repo, 'billing-service', assembly_values={'jwt_roles_claim': None})
+        fx.ready_service(self.repo, 'billing-service', assembly_values={'log_time_zone': None})
         with self.assertRaises(mz.MaterializationError) as caught:
             mz.materialize(self.repo, 'billing-service')
         self.assertEqual(caught.exception.kind, 'missing-parameter')
-        self.assertIn('jwt_roles_claim', [m['parameter'] for m in caught.exception.details['missing']])
+        self.assertIn('log_time_zone', [m['parameter'] for m in caught.exception.details['missing']])
         self.assertFalse((self.repo / 'output' / 'billing-service').exists())
 
     def test_deterministic_and_idempotent(self):

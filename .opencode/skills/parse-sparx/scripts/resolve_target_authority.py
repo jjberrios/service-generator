@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import posixpath
 import re
@@ -58,6 +59,18 @@ def split_stereotype(name: str) -> tuple[str | None, str]:
 
 
 def load_toc(data_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+    web = data_dir / "webea.json"
+    if web.is_file():
+        from webea_generation import VIEW, verify_projection
+        root = data_dir.resolve().parent.parent
+        if root.parent.name != VIEW or root.parent.parent.name != "snapshot":
+            raise ValueError("WebEA hierarchy is outside its snapshot generation view")
+        _, current = verify_projection(root.parent.parent)
+        if current != root:
+            raise ValueError("WebEA hierarchy is no longer current")
+        data = web.read_bytes()
+        hierarchy = json.loads(data)
+        return hierarchy["packages"], hierarchy["elements"], {web.name: hashlib.sha256(data).hexdigest()}
     packages: list[dict[str, Any]] = []
     elements: list[dict[str, Any]] = []
     hashes: dict[str, str] = {}
@@ -150,6 +163,8 @@ def descendants(parent_own_id: str, children: dict[str, list[dict[str, Any]]], s
 
 def role_of(row: dict[str, Any]) -> str | None:
     if row["stereotype"]:
+        if row["tocFile"] == "webea.json" and fold(row["stereotype"]).strip() == "gateway":
+            return "gateway"
         return ROLE_VOCABULARY.get(fold(row["stereotype"]).replace(" ", ""))
     return "diagram" if "diagram" in fold(row["tocType"]) else None
 
@@ -193,7 +208,11 @@ def main() -> int:
         openapi = yaml.safe_load(args.openapi.read_bytes())
         operations = [{"method": o["method"], "path": o["path"], "operationId": o.get("operationId")} for o in openapi["operations"]]
 
-    matches = [e for e in elements if e["name"] == args.target]
+    web_source = "webea.json" in toc_hashes
+    matches = [e for e in elements if e["name"] == args.target] if not web_source else [
+        e for e in elements if e["name"].casefold() == args.target.casefold() and role_of(e) == "service"
+        and e["page"].startswith("EARoot/target/")
+    ]
     paths = sorted({m["package"] for m in matches})
 
     def ancestors(package_id: str) -> list[str]:
@@ -323,6 +342,8 @@ def main() -> int:
             "metadata": {"branchRoot": page_metadata(package["page"], root) if package["page"] else None,
                          "service": page_metadata(service["page"], root)},
             "operations": branch_ops, "sparxOnlyMethods": sparx_only,
+            **({"linkedReferencePages": [{"page": e["page"]} for e in elements if e["page"].startswith("EARoot/references/")]}
+               if web_source else {}),
             **({'unresolvedHttpMethods': [element_view(m, root) for m in method_rows
                  if m['parentId'] in service_ids and not method_route(m['name'])]}
                if args.sparx_only else {}),

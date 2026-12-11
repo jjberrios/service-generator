@@ -264,6 +264,13 @@ class GenerationTests(unittest.TestCase):
         doc = files[rim.gj.EXTERNAL_DOC]
         self.assertIn('| `issuerKeyName` | `sample.company-defaults.issuer-key` | `SAMPLE_ISSUER_KEY` | yes |', doc)
         self.assertIn('orchestration.dependencies.settings.base-url', doc)
+        self.assertIn('`orchestration.dependencies.settings.connect-timeout-ms` | `orchestration.dependencies.settings.read-timeout-ms`', doc)
+        client_config = files[f'{base}/configuration/ClientConfig.java']
+        self.assertIn('@Value("${orchestration.dependencies.settings.connect-timeout-ms:${orchestration.dependencies.settings.timeout-ms:5000}}") int settingsConnectTimeoutMs', client_config)
+        self.assertIn('@Value("${orchestration.dependencies.settings.read-timeout-ms:${orchestration.dependencies.settings.timeout-ms:5000}}") int settingsReadTimeoutMs', client_config)
+        self.assertIn('if (connectTimeoutMs <= 0 || readTimeoutMs <= 0)', client_config)
+        self.assertIn('factory.setConnectTimeout(connectTimeoutMs);', client_config)
+        self.assertIn('factory.setReadTimeout(readTimeoutMs);', client_config)
         self.assertEqual(rim.component_type(rim.gj.EXTERNAL_DOC), 'external-configuration-documentation')
         findings = [f for path, text in files.items() if path.endswith('.java') for f in style_lint.lint_text(path, text)]
         self.assertEqual(findings, [])
@@ -418,28 +425,38 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(spec['restOrchestration']['irVersion'], '1.1')
         return self.materialize()
 
-    def test_external_properties_placeholders_only_in_a_created_application_properties(self):
+    def test_integrations_are_mirrored_into_both_configuration_files(self):
         report, plan = self.properties_pipeline()
         self.assertEqual(plan['plan']['patternVersion'], '1.1')
         self.assertEqual([p['name'] for p in plan['technicalChoices']['externalConfiguration']['properties']], ['issuerKeyName', 'channelLabel'])
         out = self.root / 'output' / fx.SERVICE
         created = (out / 'src/main/resources/application.properties').read_text(encoding='utf-8')
         self.assertIn('sample.company-defaults.issuer-key=${SAMPLE_ISSUER_KEY}', created)
-        self.assertIn('sample.company-defaults.channel-label=${SAMPLE_CHANNEL_LABEL}', created)
+        self.assertIn('sample.company-defaults.channel-label=${SAMPLE_CHANNEL_LABEL:}', created)
+        configmap = (out / 'config/configmap.yml.j2').read_text(encoding='utf-8')
+        self.assertIn('sample.company-defaults.issuer-key=${SAMPLE_ISSUER_KEY}', configmap)
+        for item in report['assembly']['configMapInputs'].values():
+            self.assertIn(f'{item["property"]}={item["expression"]}', configmap)
+            self.assertIn(f'{item["property"]}=${{', created)
+        self.assertIn('.connect-timeout-ms=', configmap)
+        self.assertIn('.read-timeout-ms=', configmap)
+        self.assertIn('spring.autoconfigure.exclude=', configmap)
+        self.assertNotIn('spring.datasource.', configmap)
         rows = {p['name']: p for p in report['externalConfiguration']['properties']}
         self.assertEqual(rows['issuerKeyName']['applicationProperties'], 'placeholder-in-created-application.properties')
         self.assertTrue((out / rim.gj.EXTERNAL_DOC).is_file())
         self.assertEqual(style_lint.lint_project(out)['findings'], [])
 
-    def test_existing_application_properties_is_never_modified(self):
+    def test_existing_application_properties_adds_missing_integration_keys(self):
         existing = self.root / 'output' / fx.SERVICE / 'src/main/resources/application.properties'
         existing.parent.mkdir(parents=True)
-        existing.write_bytes(b'# owned by the environment team\nserver.port=8080\n')
+        existing.write_bytes(b'# owned by the environment team\nserver.port=8080\nsample.company-defaults.channel-label=local\n')
         before = existing.read_bytes()
         report, _ = self.properties_pipeline()
-        self.assertEqual(existing.read_bytes(), before)
+        self.assertTrue(existing.read_bytes().startswith(before))
+        self.assertIn(b'sample.company-defaults.issuer-key=${SAMPLE_ISSUER_KEY}', existing.read_bytes())
         rows = report['externalConfiguration']['properties']
-        self.assertTrue(all(r['applicationProperties'].startswith('not-written') for r in rows))
+        self.assertTrue(all(r['applicationProperties'] == 'missing-properties-added; existing-values-preserved' for r in rows))
         self.assertEqual(report['externalConfiguration']['documentation'], rim.gj.EXTERNAL_DOC)
 
     def validate(self):

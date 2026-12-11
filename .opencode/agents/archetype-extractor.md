@@ -245,7 +245,9 @@ Contains machine-readable:
 ### conventions.md
 
 Documents reusable coding, build, configuration, testing, quality, runtime,
-delivery, and architecture conventions.
+delivery, and architecture conventions. Inventory bundled `libs/` files
+individually. When approved for reuse, retain their exact versions and SHA-256
+digests, and record how Docker and Maven reference them.
 
 Distinguish observed conventions from explicitly approved baselines.
 

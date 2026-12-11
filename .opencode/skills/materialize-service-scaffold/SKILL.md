@@ -8,8 +8,14 @@ description: Deterministically materializes only plan-authorized scaffold files 
 Read root `AGENTS.md` first. Use only `.factory/service-spec.yml`,
 `.factory/implementation-plan.yml`, `.factory/generation-parameters.yml`, and the
 selected archetype directory. Do not read raw OpenAPI/Sparx inputs or the
-reference project. Do not generate business behavior, build-unready files, or
-deployment resources.
+reference project. Do not generate business behavior or build-unready files.
+When the archetype opts into scaffold delivery, the shared assembler renders
+its declared delivery files, preserves Jinja variables in deployment and
+ExternalSecret templates, reports pending environment parameters, and copies
+SHA-256-pinned library artifacts byte-for-byte. When the archetype declares a
+development `application.properties` baseline, the scaffold plan must authorize
+it. The materializer creates it with the shared renderer and keeps it untracked
+by the manifest.
 
 The implementation plan's file statuses and resolved dependency values are the
 generation allowlist. The script checks every dependency before rendering,
@@ -24,8 +30,10 @@ Run from repository root:
 python .opencode/skills/materialize-service-scaffold/scripts/materialize_scaffold.py --verify-determinism
 ```
 
-The script stops if the target output directory already contains files. It does
-not run Maven or generate deployment resources.
+Full scaffold materialization stops if the target output directory already
+contains files. Use `workspace_cli.py run <service> <script> --delivery-only`
+to complete the declared delivery files in an existing scaffold under the same
+consistency gate and file protection. This does not regenerate Java or run Maven.
 
 After a separate technical-parameter approval enables only Maven build files,
 use the build-file-only materializer; it verifies the existing scaffold and

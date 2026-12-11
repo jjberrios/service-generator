@@ -55,7 +55,7 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('list')
     sub.add_parser('resolve-sparx').add_argument('path')
-    for name in ('init', 'status', 'gate-evaluate', 'gate-check', 'resume', 'preflight', 'capability-check', 'flow', 'timings', 'validate'):
+    for name in ('init', 'status', 'gate-evaluate', 'gate-check', 'resume', 'preflight', 'capability-check', 'flow', 'timings', 'validate', 'sparx-source'):
         sub.add_parser(name).add_argument('service')
     qt = sub.add_parser('question-triage')
     qt.add_argument('service')
@@ -167,6 +167,16 @@ def main(argv=None) -> int:
             print(yaml.safe_dump(out, allow_unicode=True, sort_keys=False))
         elif args.command == 'status':
             print(yaml.safe_dump({'workspace': ws.dir.relative_to(repo).as_posix(), 'state': ws.state(), 'gate': gate.load(gate.paths(ws.dir)['gate'])}, allow_unicode=True, sort_keys=False))
+        elif args.command == 'sparx-source':
+            inputs = ws.state().get('inputs') or {}
+            if inputs.get('sparxSource') == 'webea':
+                from webea_generation import workspace_source
+                try:
+                    print(workspace_source(repo, ws.service, inputs))
+                except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+                    raise wsm.WorkspaceError(str(error)) from error
+            else:
+                print(wsm.resolve_sparx_root(repo, inputs.get('sparx') or ''))
         elif args.command == 'migrate-archive':
             print(yaml.safe_dump(mig.migrate_archived_run(repo, Path(args.archive), args.service)))
         elif args.command == 'run':

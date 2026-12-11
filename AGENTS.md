@@ -473,10 +473,10 @@ authorize Maven, database access or deployment.
 The following materializer capabilities describe its currently supported technical profile, not requirements to transplant into every extracted archetype. Before using a different archetype, establish backend support for its Java version, templates, persistence and test framework; stop on unsupported profiles instead of rewriting the archetype to match the backend.
 For the supported pattern the materializer generates JUnit 5/Mockito tests with a rule traceability register and a static JaCoCo scope report (`tests-traceability.yml`, `coverage-scope.yml`, always `not-verified`); persistence tests need an explicitly authorized test-database dependency.
 Declared parameter/DTO constraints are exercised through Bean Validation, audit dates use an injectable `Clock` (system default zone, never SYSDATE), and `coverage-scope.yml` reports tool states honestly (Maven/Checkstyle/JaCoCo never claimed).
-The materializer also assembles the archetype technical files into a complete Maven project (`assemble_project.py`; every generated claro-spring-ms Java 21 service ALWAYS includes `.mvn/`, `mvnw`, `mvnw.cmd`, `Dockerfile`, `Jenkinsfile` and `config/` (deployment, ExternalSecret, configmap) with no authorization needed; environment values without an approved source appear as `<<REQUIRED:name>>` placeholders, are reported in `pendingDeploymentParameters` and are never invented; planner/validator/final report must check them; `application.properties` is only created when absent, D-015) and `validation_evidence.py` records real offline Maven/Checkstyle/JaCoCo results bound to the exact project hash (stale when it changes; Maven runs only with explicit authorization).
+The materializer also assembles the archetype technical files into a complete Maven project (`assemble_project.py`; every generated claro-spring-ms Java 21 service includes `.mvn/`, `mvnw`, `mvnw.cmd`, `Dockerfile`, `Jenkinsfile` and `config/` without separate authorization). Missing environment values in `deployment.yml.j2` and `ExternalSecret.yml.j2` remain Jinja expressions declared by the archetype, with additional parameters using `configs`; they are reported in `pendingDeploymentParameters`. The planner, validator and final report must check pending values without inventing them. `validation_evidence.py` records real offline Maven/Checkstyle/JaCoCo results bound to the exact project hash (stale when it changes; Maven runs only with explicit authorization).
 
 Existing output files modified by hand (or listed as user-owned) are preserved; replacing them needs an authorization bound to their exact content.
-`src/main/resources/application*.properties` is local environment configuration: never read, analyzed, reported, compared or overwritten by the generator; the only exception (claro-spring-ms 1.0.1, D-015) is creating `application.properties` when it does not exist, with `${ENV}` placeholders and no secrets.
+`src/main/resources/application*.properties` is development configuration and the user authorized the generator to manage it for every service (supersedes the earlier exclusion): it is created from the archetype `runtime.application_properties` when absent; when present, only keys missing from the archetype set are added, archetype `retired_keys` are removed and existing values are never changed. It stays untracked by the generation manifest, secrets remain `${ENV}` placeholders and are never invented. Agents may edit it in `archetypes/**` and `output/**` (see `opencode.jsonc`); other environments' files stay protected.
 
 ## Archetype Selection, Contract and Lifecycle
 
@@ -641,3 +641,19 @@ it must not reread raw Sparx. The normal stop is production code, planned tests
 and static/offline validation. Maven, database access and deployment require
 separate explicit authorization. Unsupported technical backend profiles are
 reported as stage failures, never hidden behind scaffold output.
+
+## Sparx source: export or WebEA
+
+Either a local export or WebEA can supply the Sparx evidence independently.
+Checkpoint field `inputs.sparxSource: export | webea` (never defaulted for new
+workspaces). `webea` needs `inputs.webea.baseUrl` and
+`inputs.sparx = input/sparx/<service>/snapshot`. `@sparx-webea-capturer` uses the
+browser read-only, on the configured host, and writes only under that snapshot.
+Resolution: service only -> Elements search («Servicio»); service + architecture
+-> Packages search, then its `5. Arquitectura de Integración`; no global fallback.
+Multiple qualifying services require selection. `webea_snapshot.py prepare-generation`
+derives a verified local evidence view from the capture. `workspace_cli.py
+sparx-source <service>` resolves the selected source for the shared authority,
+detail and sequence stages. The consistency gate rechecks the capture and its
+binding to the authority. Incomplete WebEA evidence blocks affected generation;
+it is never filled from an export or from guesses.
