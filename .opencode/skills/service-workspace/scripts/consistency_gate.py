@@ -224,7 +224,7 @@ def decide(registry: dict | None, resolutions: list, decision_ids: set, authoriz
     covered_items = [{**i, 'coveredBy': {k: covered[i['fingerprint']].get(k) for k in ('decisionId', 'quote')}} for i in items if i['fingerprint'] in covered and i['fingerprint'] not in valid]
     resolved = [{**i, 'resolution': {k: valid[i['fingerprint']].get(k) for k in ('disposition', 'approvedBy', 'approvedAt', 'justification', 'scope', 'basedOnDecision')}}
                 for i in items if i['fingerprint'] in valid]
-    orphaned = [r for fp, r in valid.items() if fp not in {i['fingerprint'] for i in items}]
+    orphaned = [r for fp, r in valid.items() if fp not in by_fp]
     sources = registry.get('sources') or {}
     evaluation_hash = digest({'covered': sorted((fp, e['decisionId'], e['decisionSha256']) for fp, e in covered.items()), 'items': sorted((i['fingerprint'], valid[i['fingerprint']]['disposition'], valid[i['fingerprint']]['approvedAt']) for i in items if i['fingerprint'] in valid),
                               'unresolved': sorted(i['fingerprint'] for i in unresolved), 'openapi': (sources.get('openapi') or {}).get('sha256'),
@@ -284,7 +284,19 @@ def build_manifest(ws_dir: Path, repo: Path) -> dict | None:
 _webea_comparison = None
 
 
-def fresh_registry(ws_dir: Path, repo: Path, service: str, persist: bool = False, *, verified_webea=False) -> dict | None:
+def comparison_record(path, key):
+    try:
+        record = json.loads(path.read_bytes())
+        registry = record['registry']
+        if isinstance(registry, dict) and record['key'] == key and record['sha256'] == digest(registry):
+            return registry
+    except (ValueError, OSError, KeyError, TypeError):
+        pass
+    return None
+
+
+def fresh_registry(ws_dir: Path, repo: Path, service: str, persist: bool = False, *,
+                   verified_webea=False, reuse_disk=False) -> dict | None:
     """Recompute the audit from the workspace artifacts and the live sources (deterministic; reuses compare_sparx_swagger)."""
     global _webea_comparison
     p = paths(ws_dir)
@@ -293,15 +305,28 @@ def fresh_registry(ws_dir: Path, repo: Path, service: str, persist: bool = False
         return None
     if manifest['service'] != service:
         raise GateError(NO_AUDIT, f'workspace artifacts belong to {manifest["service"]}, not {service}')
-    key = None
+    key, path, disk_key, registry = None, None, None, None
     if verified_webea:
-        key = (Path(ws_dir).resolve(), manifest,
-               tuple(currency.sha(p[name]) if p[name].is_file() else None for name in ('supplemental', 'decisions')))
+        ws_dir = Path(ws_dir).resolve()
+        key = (ws_dir, manifest, *(currency.sha(p[name]) if p[name].is_file() else None
+                                  for name in ('supplemental', 'decisions')))
     if key is not None and _webea_comparison and _webea_comparison[0] == key:
+        registry = deepcopy(_webea_comparison[1])
+    if key is not None and (persist or (registry is None and reuse_disk)):
+        from artifact_integrity import safe_path
+        from stage_cache import code_fingerprint
+        if ws_dir == Path(repo).resolve() / '.factory/services' / service:
+            path = safe_path(ws_dir, 'stage-cache/comparison/webea.json')
+            disk_key = digest([key, code_fingerprint(repo)])
+    stored = comparison_record(path, disk_key) if path is not None else None
+    # Persistent comparisons are advisory. The writer and gate enforcement
+    # never consume them, and a disk hit cannot populate the trusted in-memory entry.
+    if registry is None and reuse_disk:
+        registry = stored
+    if registry is not None:
         freshness = currency.verify(manifest, repo, Path(ws_dir))
         if freshness['status'] != 'current':
             raise GateError(NO_AUDIT, 'stale sources: ' + ' | '.join(freshness['stale']))
-        registry = deepcopy(_webea_comparison[1])
     else:
         try:
             registry = cmp.build_registry(
@@ -310,8 +335,15 @@ def fresh_registry(ws_dir: Path, repo: Path, service: str, persist: bool = False
                 p['manifest'], repo, workspace=Path(ws_dir), manifest_data=manifest)
         except SystemExit as error:
             raise GateError(NO_AUDIT, str(error)) from error
-        if key is not None:
-            _webea_comparison = (key, deepcopy(registry))
+    if key is not None and registry is not stored:
+        _webea_comparison = (key, deepcopy(registry))
+    if path is not None and persist and stored != registry:
+        from artifact_integrity import write_atomic
+        try:
+            record = {'key': disk_key, 'sha256': digest(registry), 'registry': registry}
+            write_atomic(path, json.dumps(record, ensure_ascii=False).encode('utf-8'))
+        except (TypeError, OSError):
+            pass  # An unavailable performance cache cannot block the audit.
     if persist:
         p['base'].mkdir(parents=True, exist_ok=True)
         p['manifest'].write_text(yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), encoding='utf-8')
@@ -319,7 +351,8 @@ def fresh_registry(ws_dir: Path, repo: Path, service: str, persist: bool = False
     return registry
 
 
-def current_decision(ws_dir: Path, repo: Path, service: str, persist: bool = False, *, review_decisions=True) -> dict:
+def current_decision(ws_dir: Path, repo: Path, service: str, persist: bool = False, *,
+                     review_decisions=True, reuse_disk=False) -> dict:
     import decision_reviews as reviews
     # The sandbox presents links; review scopes always refer to the real tree.
     ws_dir = Path(ws_dir).resolve()
@@ -383,7 +416,8 @@ def current_decision(ws_dir: Path, repo: Path, service: str, persist: bool = Fal
                 result.update(status=BLOCKED, problems=[f'operational-review-unavailable: {error}'])
         return result
     p = paths(ws_dir)
-    registry = fresh_registry(ws_dir, repo, service, persist, verified_webea=inputs.get('sparxSource') == 'webea')
+    registry = fresh_registry(ws_dir, repo, service, persist, verified_webea=inputs.get('sparxSource') == 'webea',
+                              reuse_disk=reuse_disk and not persist)
     supplemental = load(p['supplemental'])
     # Attachment review is mandatory with Swagger too, including legacy resumes.
     # A legacy authority without contractMode must not bypass evidence checks.

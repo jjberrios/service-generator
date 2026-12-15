@@ -28,6 +28,19 @@ is reused only within an outer invocation, keyed by supplied **live bytes**, wit
 independent returned objects and a bounded parsing cache. There is no persistent
 filesystem/mtime cache and no stored `CLEARED` verdict is trusted.
 
+For WebEA, a persisted audit comparison may be reused across processes when
+preparing review proposals. Its key includes the input manifest, the semantic
+review, historical decisions and pipeline code. Every hit still verifies live
+sources. Recording a review and enforcing the gate do not read that disk cache.
+Recording a finding batch verifies one live factual context, then checks each
+selection against the exact fingerprints in that context. Resume authorization
+still checks the current gate evaluation separately.
+
+Manual review groups repeated header findings only when their documented claims
+and alternatives match. The prompt lists the affected operations and saves
+each selection individually; `review --individual` keeps one prompt per finding.
+Manual and delegated review commands report the time spent recording the batch.
+
 For batch, preflight and materialization share a pure prepared plan/render when
 the exact current plan/spec/planning-input bytes, declared template bytes and
 actual template membership match. This eliminates the second planning/rendering
@@ -84,6 +97,13 @@ all tests as fast/integration/Java. Existing optional execution prerequisites an
 Maven opt-ins remain unchanged. This runner is not called by service generation.
 
 ## Measured result and limits
+
+For a WebEA comparison benchmark, compare matching `gate-evaluate` and
+`decision-request-prepare` stage/command durations separately. In a disposable
+workspace, measure a cold comparison, a new process with the identical inputs,
+and a verified refresh changing one attachment. Include `workspace_cli.py
+timings <service>` for deterministic stages and record browser capture time and
+asset counts separately. Review recording time excludes interactive input.
 
 The batch suite previously discovered 101 cases, including 64 inherited repeats.
 It now discovers the same **37 unique scenarios**, with shared setup in a fixture

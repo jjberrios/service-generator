@@ -512,6 +512,10 @@ public class Run {
             with self.subTest(shape=name):
                 self.compile_and_run(ir)
 
+    def test_generated_update_compiles_and_passes(self):
+        from test_rest_orchestration_ir_v12 import ir_with_update
+        self.compile_and_run(ir_with_update())
+
     def compile_and_run(self, ir):
         import jars
         compile_jars = [j for j in jars.collect(True) if 'jpamodelgen' not in j]

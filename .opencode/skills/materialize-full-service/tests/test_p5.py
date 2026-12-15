@@ -55,7 +55,8 @@ class ExampleTests(Base):
         self.assertEqual(found['spring.datasource.password'], '${DB_PASSWORD}')
         self.assertEqual(found['spring.datasource.username'], '${DB_USERNAME:BURO_CST_CORE}')
         self.assertTrue(found['spring.datasource.url'].startswith('${DB_URL:jdbc:oracle:thin:'))
-        self.assertEqual(found['app.datasource.schema'], 'BURO_CST_CORE')
+        self.assertEqual(found['app.datasource.schema'], '${DB_SCHEMA:${spring.datasource.username}}')
+        self.assertEqual(found['spring.datasource.hikari.schema'], '${app.datasource.schema}')
         self.assertTrue(found['security.jwt.secret-key'].startswith('${JWT_SECRET_KEY:'))
         self.assertEqual(ap.unresolved(text), [])
 

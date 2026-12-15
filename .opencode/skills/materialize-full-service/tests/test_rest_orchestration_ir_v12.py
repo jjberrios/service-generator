@@ -94,11 +94,46 @@ class ValidationTests(unittest.TestCase):
             irm.validate(doc)
         text = ' '.join(raised.exception.problems)
         self.assertIn("sql: one of ('SYSDATE',)", text)
-        self.assertIn('column: unique SQL identifier required', text)
+        self.assertIn('column: SQL identifier required', text)
         self.assertIn('technical.timeout: catalogued technical error required', text)
 
 
+def ir_with_update():
+    doc = ir12()
+    doc['operations'][0]['steps'].insert(1, {
+        'id': 's20', 'kind': 'sql-update', 'activity': 'Actualizar solicitud', 'evidence': EV,
+        'table': 'REQUESTS', 'store': 'affectedRows', 'onEmpty': 'IDF1',
+        'columns': [
+            {'column': 'STATUS', 'lookup': {'table': 'CATALOG', 'column': 'ID',
+                                           'where': {'column': 'DESCRIPTION', 'value': 'literal:OPEN',
+                                                     'type': 'text', 'upperCaseColumn': True}}},
+            {'column': 'UPDATED', 'sql': 'SYSDATE'},
+        ],
+        'where': [{'column': 'ID', 'value': 'int:7', 'type': 'integer'}],
+        'technical': {'timeout': 'IDT2', 'unavailable': 'IDT2', 'internal': 'IDT2'},
+    })
+    return doc
+
+
 class GenerationTests(unittest.TestCase):
+    def test_sql_update_renders_bounded_lookup_and_rejects_missing_or_unsafe_predicate(self):
+        doc = ir_with_update()
+        update = doc['operations'][0]['steps'][1]
+        files, _, cov, _ = rim.generate(plan_of(doc))
+        base = 'src/main/java/' + PACKAGE.replace('.', '/')
+        flow = files[f'{base}/orchestration/CreateQuoteFlow.java']
+        self.assertIn('sql.executeUpdate(menTran, new SqlUpdate("REQUESTS")', flow)
+        self.assertIn('.lookup("STATUS", "CATALOG", "ID", "DESCRIPTION", Values.text("OPEN"), SqlInsert.Type.TEXT, true)', flow)
+        self.assertIn('.where("ID", Values.integer("7"), SqlInsert.Type.INTEGER)', flow)
+        self.assertIn('.onEmpty("IDF1")', flow)
+        self.assertIn(('runtime:sql-update-required-predicate', 'SqlUpdateTest#refusesUpdateWithoutWhere'), cov)
+        findings = [f for path, text in files.items() if path.endswith('.java') for f in style_lint.lint_text(path, text)]
+        self.assertEqual([], findings, findings[:5])
+        for where in ([], [{'column': 'ID OR 1=1', 'value': 'int:7', 'type': 'integer'}]):
+            with self.subTest(where=where), self.assertRaises(irm.IRError):
+                update['where'] = where
+                irm.validate(doc)
+
     def test_v12_components_are_generated_lint_clean(self):
         files, _, cov, gaps = rim.generate(plan_of(ir12()))
         base = 'src/main/java/' + PACKAGE.replace('.', '/')

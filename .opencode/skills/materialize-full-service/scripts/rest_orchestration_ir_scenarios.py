@@ -449,7 +449,14 @@ class Run:
         self.fail(step['error'], step, kind='declared')
 
     def step_sql_insert(self, step):
-        for column in step['columns']:
+        self.sql_write(step, step['columns'])
+
+    def step_sql_update(self, step):
+        values = [column.get('lookup', {}).get('where', column) for column in step['columns']]
+        self.sql_write(step, values + step['where'])
+
+    def sql_write(self, step, values):
+        for column in values:
             if 'value' in column:
                 bound = self.value(column['value'])
                 kind = column.get('type', 'text')

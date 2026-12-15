@@ -54,6 +54,28 @@ def validate_binding(binding, decision, context):
             raise dc.DecisionError('invalid-overwrite-binding')
 
 
+def review_groups(request, active=(), *, individual=False):
+    """Group display only; the writer still records each original selection."""
+    findings = {item['fingerprint']: item for item in request['context'].get('findings', [])}
+    groups = {}
+    for decision in request['decisions']:
+        if decision['classification'] not in ('human-functional', 'explicit-authorization') or decision['decisionId'] in active:
+            continue
+        key = (decision['decisionId'],)
+        fingerprints = decision['findingFingerprints']
+        if not individual and len(fingerprints) == 1 and fingerprints[0] in findings:
+            item = findings[fingerprints[0]]
+            bindings = [alternative.get('binding') or {} for alternative in decision['alternatives']]
+            if (str(item.get('element') or '').startswith('header ')
+                    and all(b.get('kind') == 'resolve-finding' and b.get('fingerprint') == fingerprints[0] for b in bindings)):
+                key = tuple(item.get(field) for field in ('kind', 'category', 'element', 'sparx', 'swagger', 'difference'))
+                key += (dc.digest([decision['problem'], decision['evidence'], decision.get('recommendation')]),
+                        tuple((a['id'], a['description'], tuple(a['effects']), b['disposition'])
+                              for a, b in zip(decision['alternatives'], bindings)),)
+        groups.setdefault(key, []).append(decision)
+    return list(groups.values())
+
+
 def location(repo):
     """Common Git directory is a local consistency scope, NOT an identity proof."""
     repo = Path(repo).resolve()
@@ -72,13 +94,13 @@ def _functional(node):
     return node
 
 
-def context(repo, service, purpose):
+def context(repo, service, purpose, *, factual=None):
     """Version 2 factual review context; excludes derived specs and gate outputs.
 
     Reuses v1 source closure/canonicalization. Decisions do not depend on grants,
     generated plans, checkpoints or derived HTTP specs written by consolidation.
     """
-    old = dc.build(repo, service, purpose)
+    old = factual if factual is not None else dc.build(repo, service, purpose)
     artifacts = {}
     names = ('openapi-spec.yml', 'sparx-target-authority.yml', 'sparx-authoritative-endpoint-detail.yml',
              'sparx-reviewed-decisions.yml', 'consistency/resolutions.yml', 'consistency/decision-coverage.yml',
@@ -192,15 +214,15 @@ def _append(repo, service, value):
 
 
 def _record(repo, service, request_id, choices, *, scope='worktree', supersedes=(), delegation=None):
-    """Only review_cli calls this after displaying and individually selecting items.
-    Tests may simulate that local review; hashes do NOT attest who called it.
-    """
+    """Record selections from the manual UI or explicit delegated workflow."""
     request = dr.read(repo, service, request_id)
-    if dr.status(repo, service, request_id)['validity'] != 'current':
+    factual = dc.build(repo, service, request['purpose'])
+    if factual['contextId'] != request['context']['contextId']:
         raise dc.DecisionError('stale-request; prepare a current request')
     if scope not in ('worktree', 'functional-common-git') or not choices:
         raise dc.DecisionError('invalid-or-empty-review')
-    snapshot = context(repo, service, request['purpose'])
+    snapshot = context(repo, service, request['purpose'], factual=factual)
+    current_findings = {item['fingerprint'] for item in snapshot['findings']}
     selections = []
     by_id = {d['decisionId']: d for d in request['decisions']}
     for ident, choice in sorted(choices.items()):
@@ -216,7 +238,11 @@ def _record(repo, service, request_id, choices, *, scope='worktree', supersedes=
         binding = deepcopy(alt['binding']) if outcome == 'approved' else None
         if binding:
             validate_binding(binding, decision, request['context'])
-            _check_binding_now(repo, service, binding)
+            if binding['kind'] == 'resolve-finding':
+                if binding['fingerprint'] not in current_findings:
+                    raise dc.DecisionError('finding-no-longer-current')
+            else:
+                _check_binding_now(repo, service, binding)
             if scope != 'worktree' and binding['kind'] not in ('resolve-finding', 'historical-decision'):
                 raise dc.DecisionError('execution-and-overwrite-are-worktree-local')
         selections.append({'decisionId': ident, 'key': decision['key'], 'outcome': outcome,
@@ -245,11 +271,7 @@ def _check_binding_now(repo, service, binding):
     import consistency_gate as gate
     ws = Path(repo) / '.factory/services' / service
     kind = binding['kind']
-    if kind == 'resolve-finding':
-        facts = gate.current_decision(ws, repo, service, review_decisions=False)
-        if binding['fingerprint'] not in {i['fingerprint'] for i in gate.blocking_items(facts.get('_registry') or {})}:
-            raise dc.DecisionError('finding-no-longer-current')
-    elif kind == 'resume':
+    if kind == 'resume':
         result = gate.current_decision(ws, repo, service)
         if result['status'] not in (gate.AWAITING_AUTHORIZATION, gate.CLEARED) or binding['evaluationHash'] != result['evaluationHash']:
             raise dc.DecisionError('gate-not-ready-or-resume-binding-stale')

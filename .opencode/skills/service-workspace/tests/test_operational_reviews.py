@@ -99,10 +99,29 @@ class OperationalReviewTests(unittest.TestCase):
         self.assertGreater(len(request['decisions']), 1)
         choices = {d['decisionId']: ('approved', d['alternatives'][0]['id']) if n == 0 else ('pending', None)
                    for n, d in enumerate(request['decisions'])}
-        event = rv._record(self.repo, self.service, request['requestId'], choices)
+        with patch.object(gate, 'current_decision', wraps=gate.current_decision) as evaluate:
+            event = rv._record(self.repo, self.service, request['requestId'], choices)
+            self.assertEqual(evaluate.call_count, 1)
         self.assertEqual(len(rv.current(self.repo, self.service)), 1)
         self.assertEqual(self.result()['status'], gate.BLOCKED)
         self.assertEqual(sum(s['outcome'] == 'pending' for s in event['selections']), len(choices) - 1)
+
+    def test_repeated_headers_share_a_prompt_only_for_identical_evidence(self):
+        request = self.prepare()
+        decision = request['decisions'][0]
+        item = next(i for i in request['context']['findings'] if i['fingerprint'] in decision['findingFingerprints'])
+        item['element'] = 'header x-test'
+        second = copy.deepcopy(decision)
+        second.update(decisionId='another-decision', findingFingerprints=['a' * 64])
+        for alternative in second['alternatives']:
+            alternative['binding']['fingerprint'] = 'a' * 64
+        other_item = {**item, 'fingerprint': 'a' * 64, 'operation': {'method': 'GET', 'path': '/other'}}
+        request['context']['findings'].append(other_item)
+        request['decisions'].append(second)
+        self.assertEqual(rv.review_groups(request), [[decision, second]])
+        self.assertEqual(rv.review_groups(request, individual=True), [[decision], [second]])
+        other_item['swagger'] = 'A different requirement'
+        self.assertEqual(rv.review_groups(request), [[decision], [second]])
 
     def test_rejection_records_trace_without_authority(self):
         event = self.select(self.prepare(), 'rejected')

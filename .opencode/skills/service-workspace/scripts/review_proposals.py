@@ -22,7 +22,7 @@ def prepare(repo, service, kind='gate', *, decision_id=None, path=None):
                           for ident, description, binding in bindings]})
 
     if kind == 'gate':
-        result = gate.current_decision(ws, repo, service)
+        result = gate.current_decision(ws, repo, service, reuse_disk=True)
         if result['status'] == gate.CLEARED:
             return {'service': service, 'requestId': None, 'reason': 'current review reused; gate already CLEARED'}
         if result['status'] not in (gate.BLOCKED, gate.AWAITING_AUTHORIZATION):
@@ -62,4 +62,4 @@ def prepare(repo, service, kind='gate', *, decision_id=None, path=None):
                'planSha256': hashlib.sha256((ws / 'implementation-plan.yml').read_bytes()).hexdigest()})], 'service-spec.yml')
     else:
         raise dc.DecisionError('unknown-review-proposal-kind')
-    return dr.create(repo, service, {'schemaVersion': 2, 'purpose': purpose, 'decisions': items})
+    return dr.create(repo, service, {'schemaVersion': 2, 'purpose': purpose, 'decisions': items}, reuse_disk=kind == 'gate')

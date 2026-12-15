@@ -17,6 +17,7 @@ choices file: mapping `decision key` (e.g. finding-1) -> alternative id
 import argparse
 from pathlib import Path
 import sys
+import time
 
 import yaml
 
@@ -43,8 +44,6 @@ def main(argv=None):
         if len(statement) < 10:
             raise dc.DecisionError('delegation-requires-verbatim-user-statement')
         request = dr.read(repo, args.service, args.request_id)
-        if dr.status(repo, args.service, args.request_id)['validity'] != 'current':
-            raise dc.DecisionError('stale-request; prepare a current one')
         wanted = yaml.safe_load(args.choices.read_text(encoding='utf-8')) or {}
         if not isinstance(wanted, dict):
             raise dc.DecisionError('choices-must-be-a-mapping')
@@ -68,9 +67,11 @@ def main(argv=None):
             raise dc.DecisionError('no-choices')
         delegation = {'by': 'agent', 'userAuthorization': statement, 'rationale': args.rationale,
                       'choices': {k: wanted[k] for k in sorted(wanted)}}
+        start = time.perf_counter()
         result = reviews._record(repo, args.service, args.request_id, choices, delegation=delegation)
         print(reviews.WARNING)
-        print('DELEGATED review recorded:', result['eventId'], f'({len(choices)} selections)')
+        print('DELEGATED review recorded:', result['eventId'],
+              f'({len(choices)} selections, {time.perf_counter() - start:.3f} s)')
         return 0
     except (ValueError, OSError, KeyError, TypeError, yaml.YAMLError, dc.DecisionError) as error:
         print(f'delegated-review: {error}', file=sys.stderr)

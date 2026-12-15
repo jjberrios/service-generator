@@ -20,8 +20,8 @@ SUPPORTED_VERSIONS = (IR_VERSION, IR_MINOR_VERSION, IR_V12)
 KIND = 'rest-orchestration-ir'
 PATTERN = 'rest-orchestration-ir'
 STEP_KINDS = ('require-fields', 'allowed-values', 'require-when', 'remote-call', 'template-validate', 'set-default', 'map-value', 'assign',
-              'build-document', 'decision', 'fail', 'respond', 'sql-insert', 'sql-select')
-V12_STEP_KINDS = ('sql-insert', 'sql-select')
+              'build-document', 'decision', 'fail', 'respond', 'sql-insert', 'sql-select', 'sql-update')
+V12_STEP_KINDS = ('sql-insert', 'sql-select', 'sql-update')
 TERMINAL = ('fail', 'respond')
 METHODS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE')
 TECHNICAL_KINDS = ('timeout', 'unavailable', 'internal')
@@ -55,6 +55,7 @@ STEP_KEYS = {
     'remote-call': ({'dependency', 'method', 'path', 'forwardHeaders', 'outcomes', 'otherwise', 'technical', 'store'},
                     {'query', 'pathVariables', 'body', 'cache', 'headers', 'failureStore', 'statusStore'}),
     'sql-insert': ({'table', 'columns', 'technical'}, {'store'}),
+    'sql-update': ({'table', 'columns', 'where', 'technical'}, {'store', 'onEmpty'}),
     'sql-select': ({'from', 'columns', 'technical', 'store'}, {'joins', 'where', 'onEmpty', 'invalidError'}),
     'template-validate': ({'template', 'target', 'rules', 'messages', 'error', 'templateMissingError'}, set()),
     'set-default': ({'target', 'value'}, set()),
@@ -458,8 +459,10 @@ def _steps(check, steps, label, refs, defined, ids, errors, functional, dependen
             for key in ('failureStore', 'statusStore'):
                 if step.get(key):
                     defined.add(step[key])
-        elif kind == 'sql-insert':
-            _sql_insert(check, step, slabel, refs, defined, state)
+        elif kind in ('sql-insert', 'sql-update'):
+            _sql_write(check, step, slabel, refs, defined, state)
+            if 'onEmpty' in step:
+                code(step['onEmpty'], 'onEmpty')
             if step.get('store'):
                 defined.add(step['store'])
         elif kind == 'sql-select':
@@ -625,24 +628,53 @@ def _remote(check, step, label, refs, defined, errors, functional, dependencies,
         check(isinstance(cache['staleOnTechnicalFailure'], bool), f'{label}.cache.staleOnTechnicalFailure: boolean required')
 
 
-def _sql_insert(check, step, label, refs, defined, state):
-    """IR 1.2 persistence write: one INSERT with literal table/column identifiers, bound values (value references, typed) or the SYSDATE keyword."""
-    check(isinstance(step['table'], str) and SQL_NAME.match(step['table']), f'{label}.table: SQL identifier required')
+def _sql_write(check, step, label, refs, defined, state):
+    """Validate a single DML statement with closed expressions and bound values."""
+    update = step['kind'] == 'sql-update'
+
+    def identifier(value, where):
+        return check(isinstance(value, str) and SQL_NAME.fullmatch(value), f'{where}: SQL identifier required')
+
+    def predicate(item, where, allow_upper=False):
+        optional = {'upperCaseColumn'} if allow_upper else set()
+        if _closed(check, item, {'column', 'value', 'type'}, optional, where):
+            identifier(item['column'], f'{where}.column')
+            refs.value(item['value'], f'{where}.value', defined)
+            check(item['type'] in ('text', 'integer'), f'{where}.type: text or integer required')
+            upper = item.get('upperCaseColumn', False)
+            check(isinstance(upper, bool) and (not upper or item['type'] == 'text'),
+                  f'{where}.upperCaseColumn: boolean; true requires text')
+
+    identifier(step['table'], f'{label}.table')
     columns = step['columns']
     if check(isinstance(columns, list) and columns, f'{label}.columns: nonempty list required'):
         seen = set()
         for index, column in enumerate(columns):
             clabel = f'{label}.columns[{index}]'
-            if not _closed(check, column, {'column'}, {'value', 'sql', 'type'}, clabel):
+            optional = {'value', 'sql', 'type'} | ({'lookup'} if update else set())
+            if not _closed(check, column, {'column'}, optional, clabel):
                 continue
-            check(isinstance(column['column'], str) and SQL_NAME.match(column['column']) and column['column'].upper() not in seen, f'{clabel}.column: unique SQL identifier required')
+            if identifier(column['column'], f'{clabel}.column'):
+                check(column['column'].upper() not in seen, f'{clabel}.column: unique SQL identifier required')
             seen.add(str(column['column']).upper())
-            check(('value' in column) != ('sql' in column), f'{clabel}: exactly one of value or sql required')
+            if not check(len({'value', 'sql', 'lookup'} & column.keys()) == 1,
+                         f'{clabel}: exactly one assignment expression required'):
+                continue
             if 'sql' in column:
                 check(column['sql'] in SQL_KEYWORDS and 'type' not in column, f'{clabel}.sql: one of {SQL_KEYWORDS} (no type)')
+            elif 'lookup' in column:
+                check('type' not in column, f'{clabel}.type: not allowed for lookup')
+                lookup = column['lookup']
+                if _closed(check, lookup, {'table', 'column', 'where'}, set(), f'{clabel}.lookup'):
+                    identifier(lookup['table'], f'{clabel}.lookup.table')
+                    identifier(lookup['column'], f'{clabel}.lookup.column')
+                    predicate(lookup['where'], f'{clabel}.lookup.where', allow_upper=True)
             else:
                 refs.value(column['value'], f'{clabel}.value', defined)
                 check(column.get('type', 'text') in SQL_TYPES, f'{clabel}.type: one of {SQL_TYPES}')
+    if update and check(isinstance(step['where'], list) and step['where'], f'{label}.where: nonempty list required'):
+        for index, item in enumerate(step['where']):
+            predicate(item, f'{label}.where[{index}]')
     technical = step['technical']
     if _closed(check, technical, set(TECHNICAL_KINDS), set(), f'{label}.technical'):
         for kind in TECHNICAL_KINDS:

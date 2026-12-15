@@ -99,18 +99,20 @@ def build(ws_dir: Path, repo: Path, service: str, archetype: str):
             'files': {'generate': []}}
     if ir.get('limitations'):
         plan['limitations'] = [{'id': item['id'], 'statement': item['statement'], 'status': 'documented-not-implemented'} for item in ir['limitations']]
-    if rim.gj.uses_sql(ir):
+    if rim.gj.uses_sql(ir) or rim.gj.uses_select(ir):
         steps = [s for op in ir['operations'] for s in rim.gj.walk_steps(op['steps'])]
-        tables = sorted({s['table'] for s in steps if s['kind'] == 'sql-insert'} |
-                        {t['table'] for s in steps if s['kind'] == 'sql-select' for t in [s['from']] + list(s.get('joins') or [])})
-        storage = 'native-sql' if any(s['kind'] == 'sql-select' for s in steps) else 'native-sql-insert'
+        written, read = rim.gj.persistence_tables(steps)
+        tables = sorted(written | read)
+        verbs = '/'.join(verb.upper() for verb in ('insert', 'update', 'select') if any(s['kind'] == f'sql-{verb}' for s in steps))
+        storage = 'native-sql-insert' if verbs == 'INSERT' else 'native-sql'
+        components = ', '.join(component for component, used in (
+            ('persistence/SqlWriter', rim.gj.uses_sql(ir)), ('persistence/SqlReader', rim.gj.uses_select(ir))) if used)
         plan['persistenceModel'] = {'storage': storage, 'tables': tables,
-                                    'mechanism': ('JPA EntityManager native INSERT/SELECT (persistence/SqlWriter, persistence/SqlReader)' if storage == 'native-sql' else
-                                                  'JPA EntityManager native INSERT (persistence/SqlWriter)') +
+                                    'mechanism': f'JPA EntityManager native {verbs} ({components})' +
                                                  ' of the D-011 baseline (Spring Data JPA/Hibernate/Oracle/HikariCP); '
                                                  'no entity or repository; table/column identifiers and SYSDATE literally from the IR, values bound as parameters',
                                     'connection': 'spring.datasource.* external configuration of the archetype baseline (never read or written by the generator)'}
-        plan['technicalChoices']['persistence'] = {'mechanism': plan['persistenceModel']['mechanism'], 'transaction': 'one @Transactional INSERT per IR step',
+        plan['technicalChoices']['persistence'] = {'mechanism': plan['persistenceModel']['mechanism'], 'transaction': 'one @Transactional statement per IR persistence step',
                                                    'mavenAdditions': 'none (spring-boot-starter-data-jpa and the Oracle driver are baseline, D-012)'}
     if ir.get('externalProperties'):
         plan['technicalChoices']['externalConfiguration'] = {

@@ -28,12 +28,12 @@ class CapabilityGapTests(unittest.TestCase):
                                     {'type': 'Consumo de servicio REST', 'operation': 'GET', 'connection': '/a', 'name': 'Consultar'}))
         self.assertEqual(result['status'], 'none')
 
-    def test_update_and_locking_are_reported(self):
+    def test_update_is_supported_but_locking_and_delete_are_reported(self):
         result = self.report(detail({'type': 'QUERY', 'operation': 'SELECT', 'connection': 'BD: X', 'name': 'Leer'},
-                                    {'type': 'QUERY', 'operation': 'UPDATE con bloqueo', 'connection': 'BD: X', 'name': 'Actualizar'}))
+                                    {'type': 'QUERY', 'operation': 'UPDATE con bloqueo', 'connection': 'BD: X', 'name': 'Actualizar'},
+                                    {'type': 'QUERY', 'operation': 'DELETE', 'connection': 'BD: X', 'name': 'Eliminar'}))
         features = {g['feature'] for g in result['gaps']}
-        self.assertTrue({'sql-update', 'transaction-locking'} <= features)
-        self.assertNotIn('sql-select', features)
+        self.assertEqual({'sql-delete', 'transaction-locking'}, features)
 
     def test_missing_detail_is_not_available(self):
         with tempfile.TemporaryDirectory() as tmp:

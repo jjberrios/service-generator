@@ -198,14 +198,22 @@ class ConsistencyGateTests(Base):
     def test_webea_comparison_reuses_results_but_rechecks_live_swagger(self):
         ws, _ = self.service('svc')
         with patch.object(gate.cmp, 'build_registry', wraps=gate.cmp.build_registry) as build:
-            registry = gate.fresh_registry(ws.dir, self.repo, ws.service, verified_webea=True)
-            self.assertEqual(gate.fresh_registry(ws.dir, self.repo, ws.service, verified_webea=True), registry)
+            registry = gate.fresh_registry(ws.dir, self.repo, ws.service, persist=True, verified_webea=True)
+            with patch.object(gate, '_webea_comparison', None):
+                self.assertEqual(gate.fresh_registry(ws.dir, self.repo, ws.service, verified_webea=True, reuse_disk=True), registry)
             self.assertEqual(build.call_count, 1)
+            with patch.object(gate, '_webea_comparison', None):
+                self.assertEqual(gate.fresh_registry(ws.dir, self.repo, ws.service, verified_webea=True), registry)
+            self.assertEqual(build.call_count, 2)
+            supplemental = ws.dir / 'consistency/supplemental.yml'
+            supplemental.write_text('service: svc\nfindings: []\n', encoding='utf-8')
+            gate.fresh_registry(ws.dir, self.repo, ws.service, persist=True, verified_webea=True)
+            self.assertEqual(build.call_count, 3)
             source = self.repo / registry['sources']['openapi']['path']
             source.write_bytes(source.read_bytes() + b'\n# changed\n')
             with self.assertRaisesRegex(gate.GateError, 'stale sources'):
                 gate.fresh_registry(ws.dir, self.repo, ws.service, verified_webea=True)
-            self.assertEqual(build.call_count, 1)
+            self.assertEqual(build.call_count, 3)
 
     def test_consistent_sources_reach_the_gate_only_after_semantic_review_and_explicit_authorization(self):
         ws, _ = self.service('svc-a')

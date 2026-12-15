@@ -79,4 +79,5 @@ settings-local.xml
 
 # Acceso a BD interna y config local de opencode
 /tools/buro_readonly.py
+/tools/gwpdev_readonly.py
 /opencode.json

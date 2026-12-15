@@ -14,8 +14,7 @@ import yaml
 
 DETAIL = 'sparx-authoritative-endpoint-detail.yml'
 CACHE = Path('analysis') / 'capability-gap.json'
-VERSION = 2
-# IR 1.2 persistence is `sql-insert` and `sql-select` only (rest_orchestration_ir.STEP_KEYS); everything else listed here has no step kind.
+VERSION = 3
 SQL_VERB = re.compile(r'\b(SELECT|UPDATE|DELETE|MERGE|CALL|EXEC(?:UTE)?)\b', re.I)
 FEATURES = (
     ('transaction-locking', re.compile(r'bloqueo|for\s+update|\block(?:ing)?\b|rollback|transacci[oó]n(?:al)?\b', re.I),
@@ -58,8 +57,8 @@ def _scan(document):
             where = f'{label} :: {name or kind or "?"}'
             if kind == 'QUERY' or re.match(r'\s*BD\s*:', connection, re.I):
                 found_verbs = {m.group(1).upper() for m in SQL_VERB.finditer(verb + ' ' + name)}
-                for sql in sorted(found_verbs - {'INSERT', 'SELECT'}):
-                    add(f'sql-{sql.lower()}', f'persistence {sql} (IR 1.2 supports sql-insert and sql-select only)', where)
+                for sql in sorted(found_verbs - {'INSERT', 'SELECT', 'UPDATE'}):
+                    add(f'sql-{sql.lower()}', f'persistence {sql} (IR supports INSERT, SELECT and bounded UPDATE only)', where)
             text = ' '.join((name, verb))
             for feature, pattern, detail in FEATURES:
                 if pattern.search(text):

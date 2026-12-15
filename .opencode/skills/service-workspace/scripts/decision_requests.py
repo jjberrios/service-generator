@@ -101,10 +101,10 @@ def validate(proposal, context, repo, *, check_files=True):
                 raise DecisionError('invalid-recommendation-evidence')
 
 
-def assemble(repo, service, proposal):
+def assemble(repo, service, proposal, *, reuse_disk=False):
     if not isinstance(proposal, dict):
         raise DecisionError('invalid-decision-proposal')
-    context = dc.build(repo, service, proposal.get('purpose'))
+    context = dc.build(repo, service, proposal.get('purpose'), reuse_disk=reuse_disk)
     validate(proposal, context, repo)
     items = []
     for item in sorted(proposal['decisions'], key=lambda d: d['key']):
@@ -127,8 +127,8 @@ def directory(repo, service):
     return safe_path(Path(repo).resolve(), f'.factory/services/{service}/decision-requests')
 
 
-def create(repo, service, proposal):
-    request = assemble(repo, service, proposal)
+def create(repo, service, proposal, *, reuse_disk=False):
+    request = assemble(repo, service, proposal, reuse_disk=reuse_disk)
     base = directory(repo, service)
     target = safe_path(base, request['requestId'] + '.yml')
     payload = encode(request)

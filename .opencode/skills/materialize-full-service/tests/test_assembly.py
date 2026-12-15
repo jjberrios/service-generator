@@ -157,7 +157,10 @@ class AssemblyTests(Base):
                     {ap.EXAMPLE: {'generationStatus': 'archetype-parameterize'}})
                 properties = files[ap.EXAMPLE]
                 self.assertIn(b'security.jwt.secret-key=${JWT_SECRET_KEY:', properties)
-                self.assertEqual(b'app.datasource.schema=BURO_CST_CORE' in properties, database_required)
+                self.assertEqual(b'app.datasource.schema=${DB_SCHEMA:${spring.datasource.username}}' in properties,
+                                 database_required)
+                self.assertEqual(b'spring.datasource.hikari.schema=${app.datasource.schema}' in properties,
+                                 database_required)
                 self.assertEqual(b'spring.autoconfigure.exclude=' in properties, not database_required)
                 self.assertNotIn(ap.EXAMPLE, {item['path'] for item in manifest['generatedFiles']})
 
@@ -169,7 +172,8 @@ class AssemblyTests(Base):
         self.assertEqual(set(properties(configmap)), set(properties(development)))
         self.assertIn('spring.datasource.url={{configs.datasource_url}}', configmap)
         self.assertIn('spring.datasource.password=${DB_PASSWORD}', configmap)
-        self.assertIn('app.datasource.schema=BURO_CST_CORE', configmap)
+        self.assertIn('app.datasource.schema=${DB_SCHEMA:${spring.datasource.username}}', configmap)
+        self.assertIn('spring.datasource.hikari.schema=${app.datasource.schema}', configmap)
         self.assertIn('security.jwt.secret-key=${JWT_SECRET_KEY}\n', configmap)
 
     def test_application_properties_is_reconciled_keeping_existing_values_and_untracked(self):

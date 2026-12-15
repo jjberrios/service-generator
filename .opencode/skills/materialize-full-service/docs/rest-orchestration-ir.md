@@ -50,7 +50,7 @@ functionally not ready.
   dependency (Spring `RestClient` from `spring-boot-starter-web`, Jackson, Lombok,
   validation and test starters are baseline).
 - D-011: JPA/Oracle/Hikari baseline dependencies stay in the POM; no entity or repository is
-  generated. SQL exists only for IR 1.2 `sql-insert` steps, executed as native INSERTs through the
+  generated. IR 1.2 `sql-insert`, `sql-select` and `sql-update` execute native statements through the
   baseline JPA `EntityManager` (no added dependency).
 - D-013: `ActivityLogger`/`ConstanApi` come from the archetype; one `ACT_<OP>_<STEP>`
   constant per IR step (value = the step `activity`) is inserted after the
@@ -159,6 +159,13 @@ documents generate exactly the same files as before (the 1.2 runtime is rendered
   `@Transactional` per statement, no entity/repository/added dependency). Query timeouts, persistence/data-access
   failures and other faults raise the declared technical codes (any technical catalogue code per kind, so a
   source that maps every database failure to 503 is representable). `store` keeps the update count.
+- Step `sql-update` adds a mandatory, nonempty `where: [{column, value, type: text|integer}]` list
+  (equality predicates joined with `AND`) and optional `onEmpty` (a catalogued functional error when
+  no rows change). Each assignment can additionally use `lookup: {table, column, where: {column,
+  value, type: text|integer, upperCaseColumn?}}` instead of `value` or `sql`. The lookup is a scalar
+  subquery; `upperCaseColumn: true` wraps the lookup filter column in `UPPER` and leaves the bound
+  value unchanged. Table and column identifiers are validated literals. The same JPA writer
+  runs the update in a transaction and `store` optionally keeps the affected-row count.
 - Value expressions `{concat: [refs]}` (texts of present operands), `{add: [refs]}` (integer sum, absent when an
   operand is not an integer), `{coalesce: [refs]}` (first non-empty), `{list: [refs]}` (JSON array),
   `{nowPlusMinutes: ref}` and `now` (injectable `Clock`, ISO-8601 local date-time, seconds precision).
@@ -178,7 +185,7 @@ documents generate exactly the same files as before (the 1.2 runtime is rendered
   plan, `assumptions-register.yml` and `EXTERNAL-CONFIGURATION.md`; open questions that must block stay in
   `unresolved`.
 
-Tests: `ExpressionsTest`, `RemoteContinuationTest`, `SqlInsertTest` (when an insert exists); flow tests use a
+Tests: `ExpressionsTest`, `RemoteContinuationTest`, `SqlInsertTest`, `SqlUpdateTest` and `SqlSelectTest` for their respective persistence steps; flow tests use a
 mocked `SqlWriter` and a fixed clock (2026-01-01T00:00:00Z); `<step>TechnicalFailure` scenarios cover calls with
 `failureStore`; numeric comparisons are not steered by synthetic inputs (unreachable branches are reported).
 
@@ -201,7 +208,7 @@ mocked `SqlWriter` and a fixed clock (2026-01-01T00:00:00Z); `<step>TechnicalFai
 
 ### Not supported in IR v1 / v1.1 / v1.2 (stop with `IRError`, never approximated)
 
-Persistence other than the IR 1.2 `sql-insert` (entities, repositories, reads, updates), loops/iterations over remote calls,
+Persistence outside the bounded IR 1.2 steps (entities, repositories, DELETE, MERGE, or arbitrary SQL), loops/iterations over remote calls,
 parallel calls, retries/backoff, compensation/rollback chains, messaging (Kafka, events),
 file/batch I/O, arithmetic or date calculations other than the IR 1.2 expressions, string formatting,
 custom per-call header mapping before IR 1.2, SOAP/non-JSON bodies, distributed locks,

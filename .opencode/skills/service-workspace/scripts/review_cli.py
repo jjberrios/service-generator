@@ -6,6 +6,7 @@ Same-user arbitrary execution can bypass it. H-02 remains open (Model B).
 import argparse
 from pathlib import Path
 import sys
+import time
 import yaml
 
 import decision_context as dc
@@ -21,6 +22,7 @@ def main(argv=None):
     review.add_argument('request_id')
     review.add_argument('--functional-common-git', action='store_true')
     review.add_argument('--supersedes', action='append', default=[])
+    review.add_argument('--individual', action='store_true', help='Prompt for each finding separately.')
     revoke = sub.add_parser('revoke')
     revoke.add_argument('service')
     revoke.add_argument('event_id')
@@ -72,10 +74,16 @@ def main(argv=None):
                 raise dc.DecisionError('stale-request; prepare a current one')
             active = {g['decisionId']: g for g in reviews.current(repo, args.service)}
             choices = {}
-            for decision in request['decisions']:
-                if decision['classification'] not in ('human-functional', 'explicit-authorization'):
-                    print(decision['key'], ': analysis/technical item; not a human approval')
-                    continue
+            groups = reviews.review_groups(request, () if args.supersedes else active, individual=args.individual)
+            findings = {item['fingerprint']: item for item in request['context'].get('findings', [])}
+            for group in groups:
+                decision = group[0]
+                if len(group) > 1:
+                    print(f'One selection for {len(group)} findings:')
+                    for member in group:
+                        item = findings[member['findingFingerprints'][0]]
+                        operation = item.get('operation') or {}
+                        print(f"  {member['key']}: {item['id']} {operation.get('method')} {operation.get('path')}")
                 print(yaml.safe_dump(decision, allow_unicode=True, sort_keys=False))
                 for alternative in decision['alternatives']:
                     binding = alternative.get('binding') or {}
@@ -84,16 +92,14 @@ def main(argv=None):
                         record = gate.decisions_by_id(repo / '.factory/services' / args.service / 'sparx-reviewed-decisions.yml').get(binding['decisionId'])
                         print('Exact historical record to reattest (including scope/effects):')
                         print(yaml.safe_dump(record, allow_unicode=True, sort_keys=False))
-                if decision['decisionId'] in active and not args.supersedes:
-                    print('Current decision reused; no repeated approval.')
-                    continue
                 answer = input('Alternative id, REJECT, or Enter to leave pending: ').strip()
                 if answer == 'REJECT':
-                    choices[decision['decisionId']] = ('rejected', None)
+                    choice = ('rejected', None)
                 elif answer:
-                    choices[decision['decisionId']] = ('approved', answer)
+                    choice = ('approved', answer)
                 else:
-                    choices[decision['decisionId']] = ('pending', None)
+                    choice = ('pending', None)
+                choices.update({member['decisionId']: choice for member in group})
             if not choices:
                 print('No new reviews required.')
                 return 0
@@ -101,9 +107,11 @@ def main(argv=None):
             print('Supersedes entire events:', args.supersedes)
             if input('Type RECORD to save exactly these selections: ') != 'RECORD':
                 return 4
+            start = time.perf_counter()
             result = reviews._record(repo, args.service, args.request_id, choices,
                                      scope='functional-common-git' if args.functional_common_git else 'worktree',
                                      supersedes=args.supersedes)
+            print(f'Recorded {len(choices)} selections in {time.perf_counter() - start:.3f} s.')
         print(yaml.safe_dump(result, allow_unicode=True, sort_keys=False))
         return 0
     except (ValueError, OSError, KeyError, TypeError, AttributeError, EOFError, yaml.YAMLError) as error:

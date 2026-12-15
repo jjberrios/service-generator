@@ -49,7 +49,7 @@ def source_path(repo, rel):
     return safe_path(repo, rel)
 
 
-def build(repo, service, purpose):
+def build(repo, service, purpose, *, reuse_disk=False):
     """Read-only snapshot; no gate persistence, checkpoint refresh or approvals.
 
     Incomplete/stale audit remains representable for analysis requests. Unexpected
@@ -120,7 +120,8 @@ def build(repo, service, purpose):
     try:
         # Factual evaluation never consumes grants: contexts cannot depend on
         # the approvals they will later validate (or recursively validate them).
-        evaluation = gate.current_decision(ws.dir, repo, service, persist=False, review_decisions=False)
+        evaluation = gate.current_decision(ws.dir, repo, service, persist=False, review_decisions=False,
+                                           reuse_disk=reuse_disk)
         registry = evaluation.get('_registry') or {}
         findings = gate.blocking_items(registry)
         audit = {'state': 'evaluated', 'comparison': evaluation.get('comparison', 'sparx-openapi'),

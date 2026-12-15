@@ -568,8 +568,12 @@ def flow_test(ir, op, names, cov, gaps):
     helpers += [f'        headers.put({gj.jstr(h["name"])}, "v");' for h in ir['headers']]
     helpers += ['        return new FlowContext(json(request), (ObjectNode) json(params), headers, null, "[T] ");', '    }']
     if uses_sql:
-        helpers += ['', '    private static SqlWriter sqlWriter() {', '        SqlWriter writer = mock(SqlWriter.class);',
-                    '        when(writer.execute(any(), any())).thenReturn(Values.integer("1"));', '        return writer;', '    }']
+        helpers += ['', '    private static SqlWriter sqlWriter() {', '        SqlWriter writer = mock(SqlWriter.class);']
+        if 'sql.execute(' in rendered:
+            helpers.append('        when(writer.execute(any(), any())).thenReturn(Values.integer("1"));')
+        if 'sql.executeUpdate(' in rendered:
+            helpers.append('        when(writer.executeUpdate(any(), any())).thenReturn(Values.integer("1"));')
+        helpers += ['        return writer;', '    }']
     if uses_reader:
         helpers += ['', '    private static SqlReader sqlReader() {', '        SqlReader reader = mock(SqlReader.class);',
                     '        when(reader.query(any(), any())).thenReturn(JsonPaths.mapper().createArrayNode().add(JsonPaths.mapper().createObjectNode()));',
@@ -652,6 +656,27 @@ def build_tests(plan):
         if gj.uses_sql(ir):
             put('persistence', 'SqlInsertTest', FIXED_V12['SqlInsertTest'])
             cov.append(('runtime:sql-insert-statement', 'SqlInsertTest#statementBindsTypedValuesAndKeepsDeclaredKeywords'))
+        if gj.uses_update(ir):
+            put('persistence', 'SqlUpdateTest', r'''class SqlUpdateTest {
+    @Test
+    void bindsLookupAndKeyAndKeepsDeclaredKeyword() {
+        SqlUpdate update = new SqlUpdate("REQUESTS")
+                .lookup("STATUS", "CATALOG", "ID", "DESCRIPTION", TextNode.valueOf("OPEN"), SqlInsert.Type.TEXT, true)
+                .keyword("UPDATED", "SYSDATE")
+                .where("ID", TextNode.valueOf("7"), SqlInsert.Type.INTEGER);
+        assertEquals("UPDATE REQUESTS SET STATUS = (SELECT ID FROM CATALOG WHERE UPPER(DESCRIPTION) = ?1), "
+                + "UPDATED = SYSDATE WHERE ID = ?2", update.sql());
+        assertEquals(List.of("OPEN", 7L), update.parameters());
+    }
+
+    @Test
+    void refusesUpdateWithoutWhere() {
+        SqlUpdate update = new SqlUpdate("REQUESTS").keyword("UPDATED", "SYSDATE");
+        assertThrows(IllegalStateException.class, update::sql);
+    }
+}''')
+            cov += [('runtime:sql-update-statement', 'SqlUpdateTest#bindsLookupAndKeyAndKeepsDeclaredKeyword'),
+                    ('runtime:sql-update-required-predicate', 'SqlUpdateTest#refusesUpdateWithoutWhere')]
         if gj.uses_select(ir):
             put('persistence', 'SqlSelectTest', FIXED_V12['SqlSelectTest'])
             cov.append(('runtime:sql-select-statement', 'SqlSelectTest#statementJoinsFiltersAndConvertsRows'))

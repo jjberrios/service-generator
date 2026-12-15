@@ -176,7 +176,7 @@ def external_configuration(ir, assembly):
               'not-written: application.properties exists and is never read or modified (D-015); provide it in the environment configuration')
     dependencies = [f'orchestration.dependencies.{gj.re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", d["id"]).lower()}.base-url (dependency {d["service"]})' for d in ir['dependencies']]
     if gj.uses_sql(ir) or gj.uses_select(ir):
-        dependencies.append('spring.datasource.url / username / password (database of the IR sql-insert/sql-select steps; D-011 baseline datasource)')
+        dependencies.append('spring.datasource.url / username / password (IR persistence steps; D-011 baseline datasource)')
     properties = [{'name': p['name'], 'property': p['property'], 'placeholder': gj.placeholder(p), 'env': p['env'], 'required': p['required'],
                    'evidence': p['evidence'], 'applicationProperties': status} for p in ir.get('externalProperties') or []]
     out = {'required': dependencies, 'note': 'Runtime values are supplied externally; generated configuration contains placeholders.'}

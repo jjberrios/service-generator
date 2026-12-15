@@ -498,19 +498,27 @@ Existing output files modified by hand (or listed as user-owned) are preserved; 
   unsupported backends are never turned into repeated questions.
 - Official Maven tests run only with `SERVICE_GENERATOR_AUTHORIZED_MAVEN_TESTS=1`.
 
-## Read-only Oracle DEV access (BURODB_DEV)
+## Read-only Oracle DEV access (BURODB_DEV and GWPDEV)
 
-The only authorized way for agents to query a database is
-`python -B tools/buro_readonly.py <operation>` against Oracle DEV `BURODB_DEV`
-(read-only). It has a fixed destination, predefined SELECT operations, no free
-SQL, no `NEXTVAL`, no `FOR UPDATE`, and runs inside `SET TRANSACTION READ ONLY`.
-Never write, alter, delete, call procedures, consume sequences or connect to any
-other database, nor via other tools or ad hoc drivers. The password comes only from
-the local environment variable `BURO_DB_PASSWORD` or the git-ignored root `.env`
-(template `.env.example`), which only the script reads; never ask for it in the chat,
-store it, print it or read environment/secret files. Do not extend the script's
-operations without explicit user approval. This rule guides the agent; it does not
-change the Oracle account's permissions.
+Agents may query Oracle DEV only through these fixed-destination tools:
+
+- `python -B tools/buro_readonly.py <operation>` for `BURODB_DEV`. The password
+  comes from `BURO_DB_PASSWORD` or the git-ignored root `.env` (template
+  `.env.example`), which only the script reads.
+- `python -B tools/gwpdev_readonly.py <operation>` for `GWPDEV` as `user_reader`.
+  The allowed operations are `ping`, `orderout-tables` (visible tables and owners),
+  `orderout-catalogs` (bounded catalog codes), and `orderout-fixture` (checks
+  selected codes without returning individual records).
+  Only the script reads the password from `GWPDEV_DB_PASSWORD` or
+  the datasource keys in `output/dom-orderout/src/main/resources/application.properties`.
+  It uses that file only if its URL and account match the fixed GWPDEV destination.
+
+Both tools accept only predefined SELECT operations inside `SET TRANSACTION
+READ ONLY`: no free SQL, `NEXTVAL`, or `FOR UPDATE`. Never write, alter, delete,
+call procedures, consume sequences, or connect to any other database or by any
+other tool or ad hoc driver. Never request passwords in chat, store or print
+passwords, or read environment/secret files directly. Extending the operations requires
+explicit user approval. These rules do not change any Oracle account's grants.
 
 ## Generated code quality and coverage
 

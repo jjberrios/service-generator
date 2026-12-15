@@ -39,7 +39,7 @@ def register(suffix, *names):
 
 register('orchestration', 'JsonPaths', 'Values', 'Checks', 'TemplateRules', 'TemplateValidator', 'Steps', 'FlowContext', 'Activities', 'Branch', 'RemoteCall',
          'RemoteExecutor', 'ResponseCache', 'Expressions')
-register('persistence', 'SqlInsert', 'SqlWriter', 'SqlSelect', 'SqlReader')
+register('persistence', 'SqlInsert', 'SqlUpdate', 'SqlWriter', 'SqlSelect', 'SqlReader')
 register('client', 'RemoteGateway', 'RemoteGateways', 'RemoteResponse', 'TechnicalFailure')
 register('configuration', 'ClientConfig', 'ClockConfig', 'ExternalProperties')
 register('exception', 'ServiceOperationException', 'ErrorCatalog', 'GlobalExceptionHandler')
@@ -1163,7 +1163,7 @@ public final class SqlInsert {
 }'''
 
 SQL_WRITER = r'''/**
- * Executes the declared INSERT statements through the JPA EntityManager of the archetype baseline (native query, one transaction per statement).
+ * Executes declared writes through the JPA EntityManager of the archetype baseline (native query, one transaction per statement).
  * Timeouts, unavailability and other database failures raise the technical errors declared by the step; no entity or repository is involved.
  */
 @Component
@@ -1177,12 +1177,7 @@ public class SqlWriter {
     @Transactional
     public JsonNode execute(String menTran, SqlInsert insert) {
         try {
-            Query query = entityManager.createNativeQuery(insert.sql());
-            List<Object> parameters = insert.parameters();
-            for (int index = 0; index < parameters.size(); index++) {
-                query.setParameter(index + 1, parameters.get(index));
-            }
-            return LongNode.valueOf(query.executeUpdate());
+            return LongNode.valueOf(write(insert.sql(), insert.parameters()));
         } catch (jakarta.persistence.QueryTimeoutException | org.springframework.dao.QueryTimeoutException failure) {
             throw failure(menTran, insert, TechnicalFailure.Kind.TIMEOUT, failure);
         } catch (PersistenceException | DataAccessException failure) {
@@ -1196,8 +1191,120 @@ public class SqlWriter {
         log.error("{}INSERT INTO {} failed ({}): {}", menTran, insert.table(), kind, failure.getMessage());
         return ErrorCatalog.build(insert.technicalError(kind), SERVICE, failure.getMessage(), null).withType(failure.getClass().getSimpleName());
     }
+
+    private int write(String statement, List<Object> parameters) {
+        Query query = entityManager.createNativeQuery(statement);
+        for (int index = 0; index < parameters.size(); index++) {
+            query.setParameter(index + 1, parameters.get(index));
+        }
+        return query.executeUpdate();
+    }
 }'''
 
+
+SQL_UPDATE = r'''/** Declarative UPDATE with mandatory equality predicates and explicitly bound values. */
+public final class SqlUpdate {
+    private final String table;
+    private final List<String> assignments = new ArrayList<>();
+    private final List<String> filters = new ArrayList<>();
+    private final List<Object> parameters = new ArrayList<>();
+    private final Map<TechnicalFailure.Kind, String> technical = new EnumMap<>(TechnicalFailure.Kind.class);
+    private String emptyError;
+
+    public SqlUpdate(String table) {
+        this.table = table;
+    }
+
+    public SqlUpdate value(String column, JsonNode value, SqlInsert.Type type) {
+        assignments.add(column + " = " + bind(value, type));
+        return this;
+    }
+
+    public SqlUpdate keyword(String column, String keyword) {
+        assignments.add(column + " = " + keyword);
+        return this;
+    }
+
+    public SqlUpdate lookup(String column, String lookupTable, String resultColumn, String filterColumn,
+            JsonNode value, SqlInsert.Type type, boolean upperCaseColumn) {
+        String filter = upperCaseColumn ? "UPPER(" + filterColumn + ")" : filterColumn;
+        assignments.add(column + " = (SELECT " + resultColumn + " FROM " + lookupTable
+                + " WHERE " + filter + " = " + bind(value, type) + ")");
+        return this;
+    }
+
+    public SqlUpdate where(String column, JsonNode value, SqlInsert.Type type) {
+        filters.add(column + " = " + bind(value, type));
+        return this;
+    }
+
+    public SqlUpdate technical(String timeout, String unavailable, String internal) {
+        technical.put(TechnicalFailure.Kind.TIMEOUT, timeout);
+        technical.put(TechnicalFailure.Kind.UNAVAILABLE, unavailable);
+        technical.put(TechnicalFailure.Kind.INTERNAL, internal);
+        return this;
+    }
+
+    public SqlUpdate onEmpty(String error) {
+        emptyError = error;
+        return this;
+    }
+
+    String sql() {
+        if (assignments.isEmpty() || filters.isEmpty()) {
+            throw new IllegalStateException("UPDATE needs assignments and predicates");
+        }
+        return "UPDATE " + table + " SET " + String.join(", ", assignments)
+                + " WHERE " + String.join(" AND ", filters);
+    }
+
+    String table() {
+        return table;
+    }
+
+    List<Object> parameters() {
+        return parameters;
+    }
+
+    String technicalError(TechnicalFailure.Kind kind) {
+        return technical.get(kind);
+    }
+
+    String emptyError() {
+        return emptyError;
+    }
+
+    private String bind(JsonNode value, SqlInsert.Type type) {
+        parameters.add(SqlInsert.convert(value, type));
+        return "?" + parameters.size();
+    }
+}'''
+
+SQL_UPDATE_EXECUTION = r'''
+    @Transactional
+    public JsonNode executeUpdate(String menTran, SqlUpdate update) {
+        int affected;
+        try {
+            affected = write(update.sql(), update.parameters());
+        } catch (jakarta.persistence.QueryTimeoutException | org.springframework.dao.QueryTimeoutException failure) {
+            throw failure(menTran, update, TechnicalFailure.Kind.TIMEOUT, failure);
+        } catch (PersistenceException | DataAccessException failure) {
+            throw failure(menTran, update, TechnicalFailure.Kind.UNAVAILABLE, failure);
+        } catch (RuntimeException failure) {
+            throw failure(menTran, update, TechnicalFailure.Kind.INTERNAL, failure);
+        }
+        if (affected == 0 && update.emptyError() != null) {
+            throw ErrorCatalog.build(update.emptyError(), null, null, null);
+        }
+        return LongNode.valueOf(affected);
+    }
+
+    private static ServiceOperationException failure(
+            String menTran, SqlUpdate update, TechnicalFailure.Kind kind, RuntimeException failure) {
+        log.error("{}UPDATE {} failed ({}): {}", menTran, update.table(), kind, failure.getMessage());
+        return ErrorCatalog.build(update.technicalError(kind), SERVICE, failure.getMessage(), null).withType(failure.getClass().getSimpleName());
+    }
+'''
 
 SQL_SELECT = r'''/** Declarative SELECT: literal tables, aliases, joins and columns, filters bound as parameters and rows converted to JSON objects. */
 public final class SqlSelect {
@@ -1710,17 +1817,14 @@ def external_configuration_doc(plan):
         lines.append(f'| {dep["service"]} | `{prefix}.base-url` | `{prefix}.connect-timeout-ms` | `{prefix}.read-timeout-ms` |')
     if uses_sql(ir) or uses_select(ir):
         steps = [s for op in ir['operations'] for s in walk_steps(op['steps'])]
-        tables = sorted({s['table'] for s in steps if s['kind'] == 'sql-insert'})
-        read = sorted({t['table'] for s in steps if s['kind'] == 'sql-select' for t in [s['from']] + list(s.get('joins') or [])})
-        lines += ['', '## Database (IR 1.2 sql-insert / sql-select steps)' if read else '## Database (IR 1.2 sql-insert steps)', '']
+        written, read = (sorted(tables) for tables in persistence_tables(steps))
+        lines += ['', '## Database (IR 1.2 persistence steps)', '']
+        if written:
+            lines.append(f'Tables written: {", ".join("`" + t + "`" for t in written)}.')
         if read:
-            if tables:
-                lines.append(f'Tables written: {", ".join("`" + t + "`" for t in tables)}.')
             lines.append(f'Tables read: {", ".join("`" + t + "`" for t in read)}.')
-            lines += ['Connection through the archetype JPA datasource: provide']
-        else:
-            lines.append(f'Tables written: {", ".join("`" + t + "`" for t in tables)}. Connection through the archetype JPA datasource: provide')
-        lines += ['`spring.datasource.url`, `spring.datasource.username` and `spring.datasource.password` in the environment configuration.']
+        lines += ['Connection through the archetype JPA datasource: provide',
+                  '`spring.datasource.url`, `spring.datasource.username` and `spring.datasource.password` in the environment configuration.']
     if ir.get('limitations'):
         lines += ['', '## Documented limitations (not implemented; see the service specification)', '']
         lines += [f'- `{item["id"]}`: {item["statement"]}' for item in ir['limitations']]
@@ -1949,17 +2053,30 @@ class FlowWriter:
                     f'{jstr(step["templateMissingError"])}, {jstr(self.join)}));']
         if kind == 'remote-call':
             return self.remote_call(step, act)
-        if kind == 'sql-insert':
+        if kind in ('sql-insert', 'sql-update'):
             self.sql = True
-            chain = [f'SqlInsert.into({jstr(step["table"])})']
+            update = kind == 'sql-update'
+            factory = 'new SqlUpdate' if update else 'SqlInsert.into'
+            chain = [f'{factory}({jstr(step["table"])})']
             for column in step['columns']:
                 if 'sql' in column:
                     chain.append(f'.keyword({jstr(column["column"])}, {jstr(column["sql"])})')
+                elif 'lookup' in column:
+                    lookup = column['lookup']
+                    predicate = lookup['where']
+                    identifiers = ', '.join(jstr(name) for name in (column['column'], lookup['table'], lookup['column'], predicate['column']))
+                    upper = 'true' if predicate.get('upperCaseColumn') else 'false'
+                    chain.append(f'.lookup({identifiers}, {value(predicate["value"])}, SqlInsert.Type.{predicate["type"].upper()}, {upper})')
                 else:
                     chain.append(f'.value({jstr(column["column"])}, {value(column["value"])}, SqlInsert.Type.{column.get("type", "text").upper()})')
+            for predicate in step.get('where', []):
+                chain.append(f'.where({jstr(predicate["column"])}, {value(predicate["value"])}, SqlInsert.Type.{predicate["type"].upper()})')
+            if step.get('onEmpty'):
+                chain.append(f'.onEmpty({jstr(step["onEmpty"])})')
             tech = step['technical']
             chain.append(f'.technical({jstr(tech["timeout"])}, {jstr(tech["unavailable"])}, {jstr(tech["internal"])})')
-            call = 'sql.execute(menTran, ' + chain[0]
+            execute = 'executeUpdate' if update else 'execute'
+            call = f'sql.{execute}(menTran, ' + chain[0]
             if step.get('store'):
                 lines = [head + f'ctx.put({jstr(step["store"])}, {call}'] + ['        ' + c for c in chain[1:]]
                 lines[-1] += ')));'
@@ -2110,8 +2227,13 @@ def build_main(plan):
     if v12:
         put('orchestration', 'Expressions', EXPRESSIONS)
         if uses_sql(ir):
-            put('persistence', 'SqlInsert', SQL_INSERT)
-            put('persistence', 'SqlWriter', SQL_WRITER)
+            update = uses_update(ir)
+            insert = SQL_INSERT.replace('private static Object convert(', 'static Object convert(') if update else SQL_INSERT
+            writer = SQL_WRITER[:-1] + SQL_UPDATE_EXECUTION + '}' if update else SQL_WRITER
+            put('persistence', 'SqlInsert', insert)
+            put('persistence', 'SqlWriter', writer)
+            if update:
+                put('persistence', 'SqlUpdate', SQL_UPDATE)
         if uses_select(ir):
             put('persistence', 'SqlSelect', SQL_SELECT)
             put('persistence', 'SqlReader', SQL_READER)
@@ -2148,7 +2270,18 @@ def walk_steps(steps):
 
 
 def uses_sql(ir):
-    return any(step['kind'] == 'sql-insert' for op in ir['operations'] for step in walk_steps(op['steps']))
+    return any(step['kind'] in ('sql-insert', 'sql-update') for op in ir['operations'] for step in walk_steps(op['steps']))
+
+
+def uses_update(ir):
+    return any(step['kind'] == 'sql-update' for op in ir['operations'] for step in walk_steps(op['steps']))
+
+
+def persistence_tables(steps):
+    written = {s['table'] for s in steps if s['kind'] in ('sql-insert', 'sql-update')}
+    read = {t['table'] for s in steps if s['kind'] == 'sql-select' for t in [s['from'], *s.get('joins', [])]}
+    read.update(c['lookup']['table'] for s in steps if s['kind'] == 'sql-update' for c in s['columns'] if 'lookup' in c)
+    return written, read
 
 
 def uses_select(ir):
