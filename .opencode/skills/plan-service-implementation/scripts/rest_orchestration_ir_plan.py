@@ -111,7 +111,11 @@ def build(ws_dir: Path, repo: Path, service: str, archetype: str):
                                     'mechanism': f'JPA EntityManager native {verbs} ({components})' +
                                                  ' of the D-011 baseline (Spring Data JPA/Hibernate/Oracle/HikariCP); '
                                                  'no entity or repository; table/column identifiers and SYSDATE literally from the IR, values bound as parameters',
-                                    'connection': 'spring.datasource.* external configuration of the archetype baseline (never read or written by the generator)'}
+                                    'connection': 'spring.datasource.* external configuration of the archetype baseline (never read or written by the generator)',
+                                    'conventionGap': {'decision': 'claro-spring-ms/1.0.1 D-027',
+                                                      'statement': 'this backend renders SQL through EntityManager native queries built from the IR; the D-027 layout '
+                                                                   '(Spring Data repositories with static named-parameter @Query, entities, records, mapper) is not rendered because the IR carries no entity or key metadata',
+                                                      'status': 'documented-not-implemented'}}
         plan['technicalChoices']['persistence'] = {'mechanism': plan['persistenceModel']['mechanism'], 'transaction': 'one @Transactional statement per IR persistence step',
                                                    'mavenAdditions': 'none (spring-boot-starter-data-jpa and the Oracle driver are baseline, D-012)'}
     if ir.get('externalProperties'):

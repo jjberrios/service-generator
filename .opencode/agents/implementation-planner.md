@@ -79,6 +79,20 @@ The following logging and Checkstyle paragraphs apply ONLY to
 `claro-spring-ms/1.0.1`. D-011 also preserves its JPA/Hibernate/Oracle/HikariCP
 baseline. Other archetypes use their own conventions, including absence.
 
+D-027 (this archetype version only) also fixes the layering: controller interface +
+`controller.impl`, advice/failure in `exception`, service interface + impl using Spring Data
+repositories directly, `dto.mapper`, record DTOs, all literals in `ConstanApi`, and static
+named-parameter `@Query(nativeQuery = true)` SQL with the schema only from
+`spring.datasource.hikari.schema` (never `{schema}`, concatenation, `EntityManager` native SQL
+or raw JDBC; snapshot-then-update locks the row in one `@Transactional` method). Plan against
+`archetype.yml#/structure_conventions`; if the selected backend cannot render it, record a
+technical gap instead of planning the old mechanism.
+
+D-028 (Jenkins Checkstyle failures on dom-orderout): plan lowerCamelCase method names,
+annotation-array children at indentation 6 or 12, lines under 250 characters (one controller
+parameter per line) and named constants for every non-ignored numeric literal in main and
+test code; record these in `qualityGates.checkstyle`.
+
 Activity logging is inherited from that archetype (D-013, reference `ActivityLogger`
 pattern): plan `activityLogging`, `ActivityLogger`/`ConstanApi`/`RequestHeaders` and their tests;
 activities come only from the authoritative flow; no masking is added; logging never alters

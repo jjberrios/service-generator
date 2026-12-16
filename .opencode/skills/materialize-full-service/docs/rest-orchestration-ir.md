@@ -247,3 +247,8 @@ predict (configuration fault, unexpected exception) is dropped, and steps/branch
 scenario reaches are listed `uncovered` with the reason in `tests-traceability.yml`.
 `coverage-scope.yml` is static (`not-verified`): JaCoCo, Maven and Checkstyle are never
 claimed.
+
+## Known gap against archetype decision D-027
+
+SQL steps (insert/update/select) are executed by generated `SqlWriter`/`SqlReader` through `EntityManager` native queries with bound parameters and unqualified tables. The D-027 layout of `claro-spring-ms/1.0.1` (entities, Spring Data repositories with static named-parameter `@Query`, record DTOs, mapper, controller/service interface+Impl, `exception` package) is NOT rendered by this backend: the IR has no entity or primary-key metadata and a faithful migration needs a new, evidenced IR extension. The plan reports it as `persistenceModel.conventionGap` (documented-not-implemented). A service that needs the D-027 layout is maintained manually under explicit authorization (as dom-orderout) until a backend is extended.
+

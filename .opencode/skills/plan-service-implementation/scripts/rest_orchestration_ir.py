@@ -44,7 +44,7 @@ HTTP_STATUS = {200: 'OK', 201: 'CREATED', 202: 'ACCEPTED', 204: 'NO_CONTENT', 40
                429: 'TOO_MANY_REQUESTS', 500: 'INTERNAL_SERVER_ERROR', 501: 'NOT_IMPLEMENTED', 502: 'BAD_GATEWAY', 503: 'SERVICE_UNAVAILABLE', 504: 'GATEWAY_TIMEOUT'}
 PLACEHOLDERS = {'{field}', '{detail}', '{service}'}
 TOP = {'irVersion', 'kind', 'service', 'sourceBindings', 'headers', 'requestHeaders', 'contractErrors', 'errorResponse', 'errors', 'dependencies',
-       'responses', 'operations', 'unresolved', 'externalProperties', 'assumptions', 'limitations'}
+       'responses', 'operations', 'unresolved', 'externalProperties', 'assumptions', 'limitations', 'persistence'}
 PROPERTY_PATH = re.compile(r'^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*)+$')
 ENV_NAME = re.compile(r'^[A-Z][A-Z0-9_]*$')
 RESERVED_PROPERTY_ROOTS = ('orchestration.dependencies.', 'spring.', 'server.', 'logging.', 'management.')
@@ -334,9 +334,59 @@ def validate(ir):
     check(isinstance(unresolved, list), 'unresolved list required (empty only when nothing is open)')
     for index, item in enumerate(unresolved or []):
         check(isinstance(item, dict) and _text(item.get('id')) and _text(item.get('description')), f'unresolved[{index}]: id and description required')
+    _persistence(check, ir, v12)
     if check.problems:
         raise IRError(check.problems)
     return ir
+
+
+ENTITY_NAME = re.compile(r'^[A-Z][A-Za-z0-9]{0,63}$')
+
+
+def sql_tables(ir):
+    """(tables written or selected `from` by SQL steps), in first-use order; lookup and join tables need no entity."""
+    found = []
+
+    def walk(steps):
+        for step in steps or []:
+            kind = step.get('kind')
+            table = step.get('table') if kind in ('sql-insert', 'sql-update') else (step.get('from') or {}).get('table') if kind == 'sql-select' else None
+            if isinstance(table, str) and table not in found:
+                found.append(table)
+            walk(step.get('then'))
+            walk(step.get('else'))
+    for op in ir.get('operations') or []:
+        if isinstance(op, dict):
+            walk(op.get('steps'))
+    return found
+
+
+def _persistence(check, ir, v12):
+    """IR 1.2 optional persistence model: entities (table, class name, single numeric id column) rendered as JPA entity + Spring Data repository (D-027)."""
+    model = ir.get('persistence')
+    if model is None:
+        return
+    if not check(v12, f'persistence requires irVersion {IR_V12!r}'):
+        return
+    if not _closed(check, model, {'entities', 'evidence'}, set(), 'persistence'):
+        return
+    _evidence(check, model, 'persistence')
+    entities = model['entities']
+    if not check(isinstance(entities, list) and entities, 'persistence.entities: nonempty list required'):
+        return
+    tables, names = set(), set()
+    for index, entity in enumerate(entities):
+        label = f'persistence.entities[{index}]'
+        if not _closed(check, entity, {'table', 'name', 'idColumn', 'idType'}, set(), label):
+            continue
+        check(isinstance(entity['table'], str) and SQL_NAME.fullmatch(entity['table']) and entity['table'].upper() not in tables, f'{label}.table: unique SQL identifier required')
+        check(isinstance(entity['name'], str) and ENTITY_NAME.fullmatch(entity['name']) and entity['name'] not in names, f'{label}.name: unique UpperCamel name required')
+        check(isinstance(entity['idColumn'], str) and SQL_NAME.fullmatch(entity['idColumn']), f'{label}.idColumn: SQL identifier required')
+        check(entity['idType'] == 'integer', f'{label}.idType: only integer (Long) is supported')
+        tables.add(str(entity.get('table')).upper())
+        names.add(entity.get('name'))
+    for table in sql_tables(ir):
+        check(table.upper() in tables, f'persistence: table {table!r} used by a SQL step needs a declared entity')
 
 
 def _external_properties(check, ir):
@@ -754,6 +804,8 @@ def evidence_lists(ir):
     for key, ident in (('headers', 'name'), ('errors', 'code'), ('dependencies', 'id'), ('responses', 'id'), ('externalProperties', 'name')):
         for item in ir.get(key) or []:
             yield f'{key}[{item[ident]}]', item['evidence']
+    if ir.get('persistence'):
+        yield 'persistence', ir['persistence']['evidence']
     for key in ('assumptions', 'limitations'):
         for item in ir.get(key) or []:
             if item.get('evidence'):

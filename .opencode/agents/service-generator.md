@@ -579,6 +579,20 @@ The following ActivityLogger and Checkstyle requirements apply ONLY to
 baseline. Other profiles retain their own logging and quality rules. Missing
 Checkstyle is `not-applicable`, never `passed`.
 
+For `claro-spring-ms/1.0.1`, D-027 also governs structure: controller interface +
+`controller.impl`, advice/failure in `exception`, service interface + impl using Spring Data
+repositories directly, `dto.mapper`, record DTOs, literals in `ConstanApi`, static
+named-parameter native `@Query` with schema only from `spring.datasource.hikari.schema`, row lock
+before snapshot-then-update, entity types matching Oracle metadata. Report as a technical
+gap (not a user question) any backend that still emits `EntityManager` native SQL, and never
+hide it. Direct manual maintenance follows the same layout.
+
+D-028 (Jenkins Checkstyle failures on dom-orderout) is equally mandatory: lowerCamelCase
+method names, annotation-array children at indentation 6 or 12, lines under 250 characters
+(one controller parameter per line), and named constants for every non-ignored numeric
+literal in main and test code. Never weaken `checkstyle.xml`; without a real Checkstyle
+run the gate stays `unverified`.
+
 Activity logging is also archetype-owned (D-013, reference `ActivityLogger` pattern). Before
 materialization verify the plan contains `activityLogging` (transaction header role, activity
 constants derived from the authoritative flow, `RequestHeaders`, per-operation request/body/error

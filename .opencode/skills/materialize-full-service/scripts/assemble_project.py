@@ -352,6 +352,13 @@ def derive_deployment_values(values: dict, provenance: dict):
             values[key], provenance[key] = value, 'derived from the service name'
 
 
+def database_secret_data(vault_path: str) -> str:
+    items = []
+    for key in ('DB_USERNAME', 'DB_PASSWORD'):
+        items.append(f'- secretKey: {key}\n  remoteRef:\n    key: {vault_path}\n    property: {key}')
+    return '\n'.join(items)
+
+
 def substitute(raw: bytes, mapping: dict, markers: dict) -> bytes:
     text = raw.decode('utf-8')
     for token, value in markers.items():
@@ -434,6 +441,10 @@ def render(plan: dict, repo: Path, ws_dir: Path, out_dir: Path, *, delivery_only
     base_values = dict(values)
     provenance = dict(provenance)
     derive_deployment_values(values, provenance)
+    if database_enabled and values.get('external_secret_additional_data') is None and '__EXTERNAL_SECRET_ADDITIONAL_DATA__' in token_files:
+        vault_path = values.get('vault_secret_path') or expressions.get('vault_secret_path') or '{{ configs.vault_secret_path }}'
+        values['external_secret_additional_data'] = database_secret_data(vault_path)
+        provenance['external_secret_additional_data'] = 'derived (D-029): DB_USERNAME and DB_PASSWORD for a service with Oracle persistence'
     mirror_configmap = '__RUNTIME_CONFIGMAP_PROPERTIES__' in token_files
     integrations = integration_properties(plan) if mirror_configmap else {}
     development_integrations = {

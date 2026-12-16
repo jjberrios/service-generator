@@ -89,6 +89,12 @@ class AssemblyTests(Base):
             self.assertNotIn('ADDITIONAL_DATA', text)
             self.assertNotIn('SPECIFICATION_OWNED', text)
 
+    def test_database_secret_entries_use_the_vault_path_expression(self):
+        text = ap.database_secret_data('{{ ambiente }}/openshift/{{ nombreVault }}')
+        self.assertIn('- secretKey: DB_USERNAME', text)
+        self.assertIn('property: DB_PASSWORD', text)
+        self.assertEqual(text.count('key: {{ ambiente }}/openshift/{{ nombreVault }}'), 2)
+
     def test_the_pom_and_the_quality_rules_of_the_archetype_are_preserved_exactly(self):
         out, _ = self.assembled('inventory-service')
         pom = (out / 'pom.xml').read_bytes()
