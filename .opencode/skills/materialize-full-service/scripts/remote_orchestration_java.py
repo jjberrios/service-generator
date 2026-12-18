@@ -18,7 +18,7 @@ EXTERNAL = {
     'BigDecimal': 'java.math.BigDecimal', 'RoundingMode': 'java.math.RoundingMode', 'LocalDate': 'java.time.LocalDate', 'LocalDateTime': 'java.time.LocalDateTime',
     'OffsetDateTime': 'java.time.OffsetDateTime', 'Instant': 'java.time.Instant', 'Clock': 'java.time.Clock', 'Duration': 'java.time.Duration', 'ZoneId': 'java.time.ZoneId',
     'DateTimeFormatter': 'java.time.format.DateTimeFormatter', 'DateTimeParseException': 'java.time.format.DateTimeParseException',
-    'Supplier': 'java.util.function.Supplier', 'Consumer': 'java.util.function.Consumer', 'Function': 'java.util.function.Function',
+    'Supplier': 'java.util.function.Supplier', 'TimeUnit': 'java.util.concurrent.TimeUnit', 'Consumer': 'java.util.function.Consumer', 'Function': 'java.util.function.Function',
     'IOException': 'java.io.IOException', 'InputStream': 'java.io.InputStream', 'SocketTimeoutException': 'java.net.SocketTimeoutException',
     'HttpStatus': 'org.springframework.http.HttpStatus', 'HttpMethod': 'org.springframework.http.HttpMethod', 'HttpHeaders': 'org.springframework.http.HttpHeaders',
     'MediaType': 'org.springframework.http.MediaType', 'ResponseEntity': 'org.springframework.http.ResponseEntity', 'HttpStatusCode': 'org.springframework.http.HttpStatusCode',

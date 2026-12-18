@@ -47,7 +47,7 @@ class AssemblyTests(Base):
             out, files = self.assembled(name)
             package_path = fx.SERVICES[name]['package'].replace('.', '/')
             java = {f'src/main/java/{package_path}/{fx.APPLICATION[name]}.java', f'src/main/java/{package_path}/configuration/swagger/SwaggerConfig.java',
-                    f'src/main/java/{package_path}/configuration/security/SecurityConfig.java', f'src/main/java/{package_path}/security/filter/JwtRequestFilter.java',
+                    f'src/main/java/{package_path}/configuration/security/SecurityConfig.java', f'src/main/java/{package_path}/configuration/jpa/SchemaConfig.java', f'src/main/java/{package_path}/security/filter/JwtRequestFilter.java',
                     f'src/main/java/{package_path}/security/service/JwtValidatorService.java', f'src/main/java/{package_path}/security/service/impl/JwtValidatorServiceImpl.java'}
             self.assertEqual(files, BUILD_FILES | DEPLOY_FILES | LIBRARY_FILES | java)
             for path in files:

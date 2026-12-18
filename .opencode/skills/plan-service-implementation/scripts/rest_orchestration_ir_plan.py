@@ -90,7 +90,7 @@ def build(ws_dir: Path, repo: Path, service: str, archetype: str):
             'activityLogging': {'requestHeaders': {'roles': {r: ir['requestHeaders'][r] for r in irm.ROLES if r in ir['requestHeaders']}}},
             'technicalChoices': {'http-client': {'mechanism': 'Spring RestClient (spring-boot-starter-web baseline, no added dependency) with JSON trees; base URLs are mandatory external configuration',
                                                   'timeoutDefaultMs': 5000,
-                                                  'justification': 'D-020: set connect and read timeouts separately via orchestration.dependencies.<id>.connect-timeout-ms and .read-timeout-ms; each falls back to the existing .timeout-ms, then 5000 ms'},
+                                                  'justification': 'D-020: set connect and read timeouts separately via orchestration.dependencies.<id>.connect-timeout-seconds and .read-timeout-seconds; fixed static archetype values (D-030): 1 s and 3 s, not environment variables'},
                                  'cache': {'mechanism': 'process-local ConcurrentHashMap keyed by dependency, method, path and parameters; TTL and stale fallback only where the IR declares them'},
                                  'mavenAdditions': {'dependencies': [], 'note': 'no dependency beyond the approved POM baseline (D-012)'},
                                  'naming': {'basePackage': 'service-spec service.package when present, else D-008 com.claro.<identity>.support',

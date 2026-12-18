@@ -224,8 +224,7 @@ global to the IR). Archetypes other than `claro-spring-ms` are rejected by the p
 `RemoteExecutor`, `ResponseCache`) and one `<Operation>Flow` per operation; `client/`
 (`RemoteGateway`, `RemoteGateways`, `RemoteResponse`, `TechnicalFailure`);
 `configuration/` (`ClientConfig`: mandatory
-`orchestration.dependencies.<kebab-id>.base-url`, `timeout-ms` default 5000 as a
-recorded technical choice; `ClockConfig`; IR 1.1 `ExternalProperties` when declared); `exception/` (`ServiceOperationException`,
+`orchestration.dependencies.<kebab-id>.base-url`, fixed `connect-timeout-seconds=1` / `read-timeout-seconds=3` (archetype D-030, static, not environment variables); `ClockConfig`; IR 1.1 `ExternalProperties` when declared); `exception/` (`ServiceOperationException`,
 `ErrorCatalog`, `GlobalExceptionHandler`); `dto/` (`RequestHeaders`, `ErrorResponse`);
 `controller/` + `controller/impl/`; `service/` + `service/impl/`.
 

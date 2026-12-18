@@ -1756,22 +1756,21 @@ def client_config(ir):
     for dep in ir['dependencies']:
         kebab = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '-', dep['id']).lower()
         prefix = f'orchestration.dependencies.{kebab}'
-        legacy = '${' + prefix + '.timeout-ms:5000}'
         dep_id = dep['id']
         params += [f'            @Value("${{{prefix}.base-url}}") String {dep_id}BaseUrl',
-                   f'            @Value("${{{prefix}.connect-timeout-ms:{legacy}}}") int {dep_id}ConnectTimeoutMs',
-                   f'            @Value("${{{prefix}.read-timeout-ms:{legacy}}}") int {dep_id}ReadTimeoutMs']
-        puts.append(f'        gateways.put({jstr(dep_id)}, gateway({jstr(dep["service"])}, {dep_id}BaseUrl, {dep_id}ConnectTimeoutMs, {dep_id}ReadTimeoutMs));')
+                   f'            @Value("${{{prefix}.connect-timeout-seconds}}") int {dep_id}ConnectTimeoutSeconds',
+                   f'            @Value("${{{prefix}.read-timeout-seconds}}") int {dep_id}ReadTimeoutSeconds']
+        puts.append(f'        gateways.put({jstr(dep_id)}, gateway({jstr(dep["service"])}, {dep_id}BaseUrl, {dep_id}ConnectTimeoutSeconds, {dep_id}ReadTimeoutSeconds));')
     signature = '    public RemoteGateways remoteGateways(\n' + ',\n'.join(params) + ') {' if params else '    public RemoteGateways remoteGateways() {'
     return '\n'.join(['/** HTTP clients of the dependencies: base URLs (mandatory) and timeouts are external configuration, never documentation values. */',
                       '@Configuration', 'public class ClientConfig {', '    @Bean', signature,
                       '        Map<String, RemoteGateway> gateways = new LinkedHashMap<>();', *puts, '        return new RemoteGateways(gateways);', '    }', '',
-                      '    private static RemoteGateway gateway(String service, String baseUrl, int connectTimeoutMs, int readTimeoutMs) {',
-                      '        if (connectTimeoutMs <= 0 || readTimeoutMs <= 0) {',
+                      '    private static RemoteGateway gateway(String service, String baseUrl, int connectTimeoutSeconds, int readTimeoutSeconds) {',
+                      '        if (connectTimeoutSeconds <= 0 || readTimeoutSeconds <= 0) {',
                       '            throw new IllegalArgumentException("Connect and read timeouts must be positive for " + service);',
                       '        }',
                       '        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();',
-                      '        factory.setConnectTimeout(connectTimeoutMs);', '        factory.setReadTimeout(readTimeoutMs);',
+                      '        factory.setConnectTimeout((int) TimeUnit.SECONDS.toMillis(connectTimeoutSeconds));', '        factory.setReadTimeout((int) TimeUnit.SECONDS.toMillis(readTimeoutSeconds));',
                       '        return new RemoteGateway(RestClient.builder().baseUrl(baseUrl).requestFactory(factory).build(), service);', '    }', '}'])
 
 
@@ -1809,12 +1808,12 @@ def external_configuration_doc(plan):
         evidence = '; '.join(e.replace('|', '\\|') for e in prop['evidence'])
         lines.append(f'| `{prop["name"]}` | `{prop["property"]}` | `{prop["env"]}` | {"yes" if prop["required"] else "no"} | {evidence} |')
     lines += ['', 'Placeholder form used by the code: `${<property>:${<ENV>}}` for required values, `${<property>:${<ENV>:}}` for optional ones.', '',
-              '## Dependency endpoints', '', 'Both timeouts use positive milliseconds. Each falls back to the existing `<prefix>.timeout-ms` setting, then to 5000 ms.',
+              '## Dependency endpoints', '', 'Both timeouts are positive seconds and fixed static archetype values (D-030): connect 1 s and read 3 s, written literally in application.properties and the ConfigMap.',
               '', '| Dependency | Base URL property (required) | Connect timeout | Read timeout |', '|---|---|---|---|']
     for dep in ir['dependencies']:
         kebab = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '-', dep['id']).lower()
         prefix = f'orchestration.dependencies.{kebab}'
-        lines.append(f'| {dep["service"]} | `{prefix}.base-url` | `{prefix}.connect-timeout-ms` | `{prefix}.read-timeout-ms` |')
+        lines.append(f'| {dep["service"]} | `{prefix}.base-url` | `{prefix}.connect-timeout-seconds` | `{prefix}.read-timeout-seconds` |')
     if uses_sql(ir) or uses_select(ir):
         steps = [s for op in ir['operations'] for s in walk_steps(op['steps'])]
         written, read = (sorted(tables) for tables in persistence_tables(steps))

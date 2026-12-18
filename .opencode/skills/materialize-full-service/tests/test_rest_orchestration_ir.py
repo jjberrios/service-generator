@@ -264,13 +264,13 @@ class GenerationTests(unittest.TestCase):
         doc = files[rim.gj.EXTERNAL_DOC]
         self.assertIn('| `issuerKeyName` | `sample.company-defaults.issuer-key` | `SAMPLE_ISSUER_KEY` | yes |', doc)
         self.assertIn('orchestration.dependencies.settings.base-url', doc)
-        self.assertIn('`orchestration.dependencies.settings.connect-timeout-ms` | `orchestration.dependencies.settings.read-timeout-ms`', doc)
+        self.assertIn('`orchestration.dependencies.settings.connect-timeout-seconds` | `orchestration.dependencies.settings.read-timeout-seconds`', doc)
         client_config = files[f'{base}/configuration/ClientConfig.java']
-        self.assertIn('@Value("${orchestration.dependencies.settings.connect-timeout-ms:${orchestration.dependencies.settings.timeout-ms:5000}}") int settingsConnectTimeoutMs', client_config)
-        self.assertIn('@Value("${orchestration.dependencies.settings.read-timeout-ms:${orchestration.dependencies.settings.timeout-ms:5000}}") int settingsReadTimeoutMs', client_config)
-        self.assertIn('if (connectTimeoutMs <= 0 || readTimeoutMs <= 0)', client_config)
-        self.assertIn('factory.setConnectTimeout(connectTimeoutMs);', client_config)
-        self.assertIn('factory.setReadTimeout(readTimeoutMs);', client_config)
+        self.assertIn('@Value("${orchestration.dependencies.settings.connect-timeout-seconds}") int settingsConnectTimeoutSeconds', client_config)
+        self.assertIn('@Value("${orchestration.dependencies.settings.read-timeout-seconds}") int settingsReadTimeoutSeconds', client_config)
+        self.assertIn('if (connectTimeoutSeconds <= 0 || readTimeoutSeconds <= 0)', client_config)
+        self.assertIn('factory.setConnectTimeout((int) TimeUnit.SECONDS.toMillis(connectTimeoutSeconds));', client_config)
+        self.assertIn('factory.setReadTimeout((int) TimeUnit.SECONDS.toMillis(readTimeoutSeconds));', client_config)
         self.assertEqual(rim.component_type(rim.gj.EXTERNAL_DOC), 'external-configuration-documentation')
         findings = [f for path, text in files.items() if path.endswith('.java') for f in style_lint.lint_text(path, text)]
         self.assertEqual(findings, [])
@@ -438,8 +438,8 @@ class PipelineTests(unittest.TestCase):
         for item in report['assembly']['configMapInputs'].values():
             self.assertIn(f'{item["property"]}={item["expression"]}', configmap)
             self.assertIn(f'{item["property"]}=${{', created)
-        self.assertIn('.connect-timeout-ms=', configmap)
-        self.assertIn('.read-timeout-ms=', configmap)
+        self.assertIn('.connect-timeout-seconds=1', configmap)
+        self.assertIn('.read-timeout-seconds=3', configmap)
         self.assertIn('spring.autoconfigure.exclude=', configmap)
         self.assertNotIn('spring.datasource.', configmap)
         rows = {p['name']: p for p in report['externalConfiguration']['properties']}
